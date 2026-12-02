@@ -597,6 +597,16 @@ impl Engine {
     pub fn send(&self, to: u16, reliable: bool, bytes: Vec<u8>) {
         self.act(|c| c.send(to, reliable, &bytes, now()))
     }
+    /// Queue for a member without sending; `flush` sends everything queued,
+    /// one relay frame per member and class where it fits. Queue a tick's
+    /// messages, then flush once at the end of the tick.
+    pub fn queue(&self, to: u16, reliable: bool, bytes: Vec<u8>) {
+        self.sh.borrow_mut().core.queue(to, reliable, &bytes)
+    }
+    /// Send everything `queue`d now.
+    pub fn flush(&self) {
+        self.act(|c| c.flush(now()))
+    }
     pub fn report(&self, metrics: Value) {
         self.act(|c| c.report(metrics))
     }
@@ -748,6 +758,19 @@ impl WebEngine {
     /// Send bytes to a member (0xFFFF = everyone).
     pub fn send(&self, to: u16, reliable: bool, bytes: &[u8]) {
         self.e.send(to, reliable, bytes.to_vec())
+    }
+
+    /// Queue bytes for a member (0xFFFF = everyone) without sending them.
+    /// Call `flush` at the end of the tick: everything queued for one member
+    /// goes out together (one relay frame per class where it fits) instead
+    /// of one frame per message.
+    pub fn queue(&self, to: u16, reliable: bool, bytes: &[u8]) {
+        self.e.queue(to, reliable, bytes.to_vec())
+    }
+
+    /// Send everything `queue`d now.
+    pub fn flush(&self) {
+        self.e.flush()
     }
 
     pub fn online(&self) -> bool {
