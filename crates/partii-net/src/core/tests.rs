@@ -561,8 +561,10 @@ fn queued_sends_go_out_as_one_bundled_relay_frame() {
             }
         })
         .collect();
-    assert_eq!(frames.len(), 1, "{frames:?}");
+    // Unreliable (with any due ping) in one bundle, reliable in its own frame.
+    assert_eq!(frames.len(), 2, "{frames:?}");
     assert_eq!(frames[0][0], RELAY_BUNDLE);
+    assert_eq!(frames[1][0], RELAY_FRAME);
     // The receiver unpacks every datagram.
     let mut b = core(true);
     online(&mut b, "ws");
@@ -573,9 +575,11 @@ fn queued_sends_go_out_as_one_bundled_relay_frame() {
         0.0,
     );
     b.drain();
-    let mut f = frames[0].clone();
-    f[1..3].copy_from_slice(&1u16.to_be_bytes());
-    b.on_binary(&f, 2.0);
+    for f in &frames {
+        let mut f = f.clone();
+        f[1..3].copy_from_slice(&1u16.to_be_bytes());
+        b.on_binary(&f, 2.0);
+    }
     let got: Vec<Vec<u8>> = events(&b.drain())
         .into_iter()
         .filter_map(|e| {
@@ -2123,4 +2127,217 @@ fn net_stats_never_holds_up_leave() {
     let acts = d.drain();
     assert!(net_stats(&acts).is_empty());
     assert!(matches!(&events(&acts)[..], [Event::Failed { req, code, .. }] if *req == id && code == "offline"));
+}
+
+// ── Coalescing per link and flush ──
+
+/// A peer in a room with members 1 and 2 over the ws relay, its first
+/// flush (and the ping it carries) already sent.
+fn relay_pair(you: u16) -> Core {
+    let mut c = core(true);
+    online(&mut c, "ws");
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    c.drain();
+    c.on_text(
+        &json!({"t": "ok", "id": id, "room": room(you, &[1, 2])}).to_string(),
+        0.0,
+    );
+    c.flush(0.0);
+    c.drain();
+    c
+}
+
+fn binaries(actions: Vec<Action>) -> Vec<Vec<u8>> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SendBinary(b) => Some(b),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The datagrams in one relay frame, as a receiver splits it.
+fn unpack(f: &[u8]) -> Vec<Vec<u8>> {
+    if f[0] == RELAY_FRAME {
+        return vec![f[3..].to_vec()];
+    }
+    assert_eq!(f[0], RELAY_BUNDLE);
+    let n = f[3] as usize;
+    let mut out = Vec::new();
+    let mut i = 4;
+    for _ in 0..n {
+        let len = u16::from_le_bytes([f[i], f[i + 1]]) as usize;
+        out.push(f[i + 2..i + 2 + len].to_vec());
+        i += 2 + len;
+    }
+    assert_eq!(i, f.len(), "bundle has trailing bytes");
+    out
+}
+
+/// Feed frames sent to member 2 into `b` (member 2) as if from member 1.
+fn deliver(b: &mut Core, frames: &[Vec<u8>], now: f64) -> Vec<(bool, Vec<u8>)> {
+    for f in frames {
+        let mut f = f.clone();
+        f[1..3].copy_from_slice(&1u16.to_be_bytes());
+        b.on_binary(&f, now);
+    }
+    events(&b.drain())
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Message {
+                from: 1,
+                reliable,
+                bytes,
+            } => Some((reliable, bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_lone_send_is_one_plain_relay_frame_as_before() {
+    let mut a = relay_pair(1);
+    a.send(2, false, b"hi", 1.0);
+    assert_eq!(
+        binaries(a.drain()),
+        vec![vec![RELAY_FRAME, 0, 2, crate::link::UNREL, b'h', b'i']]
+    );
+}
+
+#[test]
+fn a_ticks_sends_to_one_link_go_out_as_one_frame_in_order() {
+    let mut a = relay_pair(1);
+    for i in 0..3u8 {
+        a.queue(2, false, &[b'i', i]);
+    }
+    a.flush(1.0);
+    let frames = binaries(a.drain());
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0][0], RELAY_BUNDLE);
+    assert_eq!(frames[0][1..3], [0, 2]);
+    let mut b = relay_pair(2);
+    let got = deliver(&mut b, &frames, 2.0);
+    assert_eq!(
+        got,
+        (0..3u8).map(|i| (false, vec![b'i', i])).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reliable_and_unreliable_never_share_a_frame() {
+    let mut a = relay_pair(1);
+    a.queue(2, false, b"u1");
+    a.queue(2, true, b"r1");
+    a.queue(2, false, b"u2");
+    a.queue(2, true, b"r2");
+    a.flush(1.0);
+    let frames = binaries(a.drain());
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    use crate::link::{ACK, REL};
+    for f in &frames {
+        let kinds: Vec<bool> = unpack(f)
+            .iter()
+            .map(|d| d[0] == REL || d[0] == ACK)
+            .collect();
+        assert!(
+            kinds.iter().all(|k| *k == kinds[0]),
+            "a frame mixes classes: {f:?}"
+        );
+    }
+    let mut b = relay_pair(2);
+    let got = deliver(&mut b, &frames, 2.0);
+    let unrel: Vec<&[u8]> = got.iter().filter(|m| !m.0).map(|m| &m.1[..]).collect();
+    let rel: Vec<&[u8]> = got.iter().filter(|m| m.0).map(|m| &m.1[..]).collect();
+    assert_eq!(unrel, vec![&b"u1"[..], b"u2"]);
+    assert_eq!(rel, vec![&b"r1"[..], b"r2"]);
+}
+
+#[test]
+fn a_batch_over_the_relay_max_splits_in_order() {
+    let mut a = relay_pair(1);
+    // 200 × 1 KB unreliable: about 200 KB, so at least 4 frames.
+    let msgs: Vec<Vec<u8>> = (0..200u16)
+        .map(|i| {
+            let mut m = vec![(i % 251) as u8; 1024];
+            m[..2].copy_from_slice(&i.to_be_bytes());
+            m
+        })
+        .collect();
+    for m in &msgs {
+        a.queue(2, false, m);
+    }
+    a.flush(1.0);
+    let frames = binaries(a.drain());
+    assert!(frames.len() >= 4, "{}", frames.len());
+    for f in &frames {
+        assert!(f.len() - 3 <= MAX_RELAY_PAYLOAD, "frame payload {}", f.len() - 3);
+    }
+    let mut b = relay_pair(2);
+    let got = deliver(&mut b, &frames, 2.0);
+    assert_eq!(got.len(), msgs.len());
+    for (g, m) in got.iter().zip(&msgs) {
+        assert_eq!((g.0, &g.1), (false, m));
+    }
+}
+
+#[test]
+fn a_large_reliable_burst_splits_under_the_relay_max_and_arrives_whole() {
+    let mut a = relay_pair(1);
+    // 300 KB reliable: hundreds of ARQ fragments, more than one frame holds.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+    a.queue(2, true, &big);
+    a.queue(2, true, b"after");
+    a.flush(1.0);
+    let frames = binaries(a.drain());
+    assert!(frames.len() >= 5, "{}", frames.len());
+    for f in &frames {
+        assert!(f.len() - 3 <= MAX_RELAY_PAYLOAD, "frame payload {}", f.len() - 3);
+    }
+    let mut b = relay_pair(2);
+    let got = deliver(&mut b, &frames, 2.0);
+    assert_eq!(got, vec![(true, big), (true, b"after".to_vec())]);
+}
+
+#[test]
+fn relay_frames_split_on_count_size_and_class_keeping_order() {
+    use crate::link::{ACK, REL, UNREL};
+    let d = |k: u8, i: u16, len: usize| {
+        let mut v = vec![k];
+        v.extend_from_slice(&i.to_be_bytes());
+        v.resize(len.max(3), 7);
+        v
+    };
+    // Count cap: 300 tiny datagrams → 255 + 45.
+    let tiny: Vec<Vec<u8>> = (0..300).map(|i| d(UNREL, i, 3)).collect();
+    let frames = relay_frames(9, tiny.clone());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0][3], 255);
+    assert_eq!(frames.iter().flat_map(|f| unpack(f)).collect::<Vec<_>>(), tiny);
+    // Size cap: payload exactly at the max fits; one byte more splits.
+    let len = (MAX_RELAY_PAYLOAD - 1) / 2 - 2;
+    let fit = vec![d(UNREL, 0, len), d(UNREL, 1, len)];
+    assert_eq!(relay_frames(9, fit.clone()).len(), 1);
+    assert_eq!(relay_frames(9, fit)[0].len() - 3, MAX_RELAY_PAYLOAD - 1);
+    let over = vec![d(UNREL, 0, len), d(UNREL, 1, len + 2)];
+    let frames = relay_frames(9, over.clone());
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f[0] == RELAY_FRAME));
+    assert_eq!(frames.iter().flat_map(|f| unpack(f)).collect::<Vec<_>>(), over);
+    // Classes: reliable first here because it came first; each keeps order.
+    let mixed = vec![
+        d(REL, 0, 8),
+        d(UNREL, 1, 8),
+        d(ACK, 2, 13),
+        d(UNREL, 3, 8),
+        d(REL, 4, 8),
+    ];
+    let frames = relay_frames(9, mixed.clone());
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        unpack(&frames[0]),
+        vec![mixed[0].clone(), mixed[2].clone(), mixed[4].clone()]
+    );
+    assert_eq!(unpack(&frames[1]), vec![mixed[1].clone(), mixed[3].clone()]);
+    assert!(frames.iter().all(|f| f[1..3] == [0, 9]));
 }

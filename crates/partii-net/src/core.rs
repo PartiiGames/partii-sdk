@@ -3,7 +3,7 @@
 //! I/O. Drivers (native: tokio + tungstenite + webrtc-rs; web: web-sys)
 //! feed it what happened and carry out the `Action`s it returns.
 
-use crate::link::{Link, LinkEvent, PathId};
+use crate::link::{Link, LinkEvent, PathId, ACK, REL};
 use crate::netstats::{self, CandType, LinkStats, NET_STATS_CAP};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,6 +41,12 @@ const PC_RECOVER_OPEN_MS: f64 = 4_500.0;
 pub const JOIN_RETRIES: u32 = 2;
 pub const JOIN_RETRY_MS: f64 = 250.0;
 pub use partii_protocol::room::{BROADCAST, RELAY_BUNDLE, RELAY_FRAME};
+/// The largest relay frame payload the edge forwards (the bytes after
+/// `[kind][to u16]`); bigger frames are dropped. The edge's
+/// `MAX_RELAY_BYTES` (platform/edge/src/protocol.ts).
+pub const MAX_RELAY_PAYLOAD: usize = 64 * 1024;
+/// Most datagrams one `RELAY_BUNDLE` can count (its `n` is one byte).
+const MAX_BUNDLE_COUNT: usize = 255;
 /// A member that joined a room it did not create holds its non-host WebRTC
 /// paths this long for the host's topology announcement (see [`Topology`]).
 /// An old host never sends one: then a member that asked for a topology
@@ -786,7 +792,9 @@ impl Core {
         }
     }
 
-    /// Send to one member (or `BROADCAST`) now.
+    /// Send to one member (or `BROADCAST`) now. Each call flushes, so its
+    /// own relay frame; to send a tick's messages as one frame per member,
+    /// `queue` them and `flush` once.
     pub fn send(&mut self, to: u16, reliable: bool, bytes: &[u8], now: f64) {
         let targets = self.targets(to);
         for mid in targets {
@@ -1843,23 +1851,8 @@ impl Core {
             }
         }
         if matches!(self.sock, Sock::Up) && !ws.is_empty() {
-            if let [one] = &ws[..] {
-                let mut f = Vec::with_capacity(one.len() + 3);
-                f.push(RELAY_FRAME);
-                f.extend_from_slice(&mid.to_be_bytes());
-                f.extend_from_slice(one);
+            for f in relay_frames(mid, ws) {
                 self.out.push_back(Action::SendBinary(f));
-            } else {
-                for chunk in ws.chunks(255) {
-                    let mut f = vec![RELAY_BUNDLE];
-                    f.extend_from_slice(&mid.to_be_bytes());
-                    f.push(chunk.len() as u8);
-                    for d in chunk {
-                        f.extend_from_slice(&(d.len() as u16).to_le_bytes());
-                        f.extend_from_slice(d);
-                    }
-                    self.out.push_back(Action::SendBinary(f));
-                }
             }
         }
         for e in events {
@@ -1878,6 +1871,86 @@ impl Core {
             }
         }
     }
+}
+
+/// Pack the datagrams one flush has for `mid`'s ws relay path into as few
+/// relay frames as fit, in order.
+///
+/// Coalescing is per link and per flush only: nothing is held back for a
+/// later flush. The two delivery classes never share a frame: ARQ traffic
+/// (reliable data and its acks) goes in one run of frames, unreliable
+/// messages and link probes (pings, pongs) in another, so a frame the relay
+/// drops never takes the other class with it. Within a class the order is
+/// kept, and the class whose first datagram came first goes first.
+///
+/// Losing one coalesced unreliable frame (the relay drops whole frames over
+/// its per-sender budget) loses every unreliable message in it; that is
+/// accepted: unreliable means the game copes with loss, and one frame
+/// instead of many is what keeps the sender under the budget. Reliable data
+/// in a dropped frame is resent by the ARQ.
+///
+/// A frame's payload stays within `MAX_RELAY_PAYLOAD` and a bundle within
+/// `MAX_BUNDLE_COUNT` datagrams; more becomes several frames. A frame of one
+/// datagram is a plain `RELAY_FRAME`, byte for byte what a lone send was
+/// before. A single datagram too big for the relay goes out alone as before
+/// (the edge drops it; the ARQ fragments reliable data well below that).
+fn relay_frames(mid: u16, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let arq = |d: &[u8]| matches!(d.first(), Some(&REL) | Some(&ACK));
+    let mut classes: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+    let mut first: Option<usize> = None;
+    for d in datagrams {
+        let c = arq(&d) as usize;
+        first.get_or_insert(c);
+        classes[c].push(d);
+    }
+    let order = match first {
+        Some(1) => [1, 0],
+        _ => [0, 1],
+    };
+    let mut frames = Vec::new();
+    for c in order {
+        let mut chunk: Vec<Vec<u8>> = Vec::new();
+        // The bundle payload so far: its count byte plus each [len][bytes].
+        let mut size = 1;
+        for d in std::mem::take(&mut classes[c]) {
+            let add = 2 + d.len();
+            if !chunk.is_empty()
+                && (chunk.len() >= MAX_BUNDLE_COUNT || size + add > MAX_RELAY_PAYLOAD)
+            {
+                frames.push(relay_frame(mid, &chunk));
+                chunk.clear();
+                size = 1;
+            }
+            size += add;
+            chunk.push(d);
+        }
+        if !chunk.is_empty() {
+            frames.push(relay_frame(mid, &chunk));
+        }
+    }
+    frames
+}
+
+/// One relay frame to `mid`: `RELAY_FRAME` for one datagram, else a
+/// `RELAY_BUNDLE` (`[0x02][to][n]{[len u16 LE][bytes]}`).
+fn relay_frame(mid: u16, chunk: &[Vec<u8>]) -> Vec<u8> {
+    if let [one] = chunk {
+        let mut f = Vec::with_capacity(one.len() + 3);
+        f.push(RELAY_FRAME);
+        f.extend_from_slice(&mid.to_be_bytes());
+        f.extend_from_slice(one);
+        return f;
+    }
+    let len: usize = chunk.iter().map(|d| 2 + d.len()).sum();
+    let mut f = Vec::with_capacity(4 + len);
+    f.push(RELAY_BUNDLE);
+    f.extend_from_slice(&mid.to_be_bytes());
+    f.push(chunk.len() as u8);
+    for d in chunk {
+        f.extend_from_slice(&(d.len() as u16).to_le_bytes());
+        f.extend_from_slice(d);
+    }
+    f
 }
 
 #[cfg(test)]

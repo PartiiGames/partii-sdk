@@ -92,11 +92,11 @@ pub const REPROMOTE_HOLD_MS: f64 = 1500.0;
 /// direct after every stall on the Fly jitter run.
 pub const SETTLE_MS: f64 = 3000.0;
 
-const PING: u8 = 0x10;
-const PONG: u8 = 0x11;
-const UNREL: u8 = 0x20;
-const REL: u8 = 0x30;
-const ACK: u8 = 0x31;
+pub(crate) const PING: u8 = 0x10;
+pub(crate) const PONG: u8 = 0x11;
+pub(crate) const UNREL: u8 = 0x20;
+pub(crate) const REL: u8 = 0x30;
+pub(crate) const ACK: u8 = 0x31;
 
 #[derive(Debug, Clone, Default)]
 pub struct PathState {
