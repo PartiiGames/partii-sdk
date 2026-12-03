@@ -3047,3 +3047,26 @@ fn leave_during_a_resume_handshake_posts_and_rides_the_resumed_socket() {
     assert!(!c.leaving());
     assert_eq!(c.leave_landed(), Some(true));
 }
+
+#[test]
+fn leave_during_a_reconnect_on_an_older_edge_never_takes_the_seat_back() {
+    // sandii A1-linger (room NYKPA): leave() while reconnecting failed `offline`
+    // and the resume a second later took the seat back (peer_connected x3).
+    let mut c = leave_host(false);
+    c.tick(1_000.0);
+    c.on_socket_closed(1_000.0);
+    c.drain();
+    let id = c.leave();
+    assert!(matches!(&events(&c.drain())[..], [Event::Failed { req, code, .. }] if *req == id && code == "offline"));
+    c.tick(1_250.0);
+    c.on_socket_open(1_260.0);
+    c.drain();
+    c.on_text(
+        &json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": [], "room": room(1, &[1, 2])}).to_string(),
+        1_300.0,
+    );
+    let acts = c.drain();
+    assert_eq!(texts(&acts).iter().filter(|t| t["t"] == "leave" && t["code"] == "ABCDE").count(), 1, "the leave goes on the resumed socket");
+    assert!(c.room().is_none() && c.link(2).is_none());
+    assert!(events(&acts).iter().all(|e| !matches!(e, Event::Resumed { .. } | Event::PeerConnected { .. })));
+}

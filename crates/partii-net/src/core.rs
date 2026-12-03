@@ -767,7 +767,13 @@ impl Core {
                 }
                 id
             }
-            _ => {
+            other => {
+                // An older edge (or no room): the plain leave as before. A
+                // resume that finds the left room still held leaves it again
+                // (`welcome`), whatever the edge.
+                if other.is_some() {
+                    self.left_code = other;
+                }
                 self.leave_landed = Some(self.online());
                 self.request(Req::Other, json!({"t": "leave"}))
             }
