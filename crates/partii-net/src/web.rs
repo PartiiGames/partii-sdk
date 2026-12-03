@@ -35,6 +35,10 @@ struct Inner {
     ws_epoch: u32,
     pcs: HashMap<(u16, PathId), Pc>,
     events: Vec<Event>,
+    /// The tick interval (handle and callback) until `close`.
+    tick: Option<(i32, Closure<dyn FnMut()>)>,
+    /// `close` was called: nothing more is done.
+    closed: bool,
 }
 
 type Shared = Rc<RefCell<Inner>>;
@@ -50,6 +54,9 @@ fn path_name(p: PathId) -> &'static str {
 /// Run the core's actions (and any they lead to).
 fn perform(sh: &Shared) {
     loop {
+        if sh.borrow().closed {
+            return;
+        }
         let actions = sh.borrow_mut().core.drain();
         if actions.is_empty() {
             return;
@@ -503,20 +510,55 @@ impl Engine {
             ws_epoch: 0,
             pcs: HashMap::new(),
             events: Vec::new(),
+            tick: None,
+            closed: false,
         }));
         let s = sh.clone();
         let tick = Closure::<dyn FnMut()>::new(move || {
+            if s.borrow().closed {
+                return;
+            }
             s.borrow_mut().core.tick(now());
             perform(&s);
         });
         if let Some(win) = web_sys::window() {
-            let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(
+            if let Ok(id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
                 tick.as_ref().unchecked_ref(),
                 TICK_MS as i32,
-            );
+            ) {
+                sh.borrow_mut().tick = Some((id, tick));
+            }
         }
-        tick.forget();
         Engine { sh }
+    }
+
+    /// Stop this engine without leaving: the tick stops and the session
+    /// socket and peer connections close, so another engine can take over
+    /// the same `conn` (its resume keeps the seat). Nothing is sent and no
+    /// more events arrive. Idempotent; dropping the engine does the same.
+    pub fn close(&self) {
+        let (tick, ws, pcs) = {
+            let mut i = self.sh.borrow_mut();
+            if i.closed {
+                return;
+            }
+            i.closed = true;
+            // Late events from the socket are dropped by epoch.
+            i.ws_epoch += 1;
+            (i.tick.take(), i.ws.take(), std::mem::take(&mut i.pcs))
+        };
+        if let (Some((id, _)), Some(win)) = (&tick, web_sys::window()) {
+            win.clear_interval_with_handle(*id);
+        }
+        // The callback held the engine (a cycle); with the interval
+        // cleared it can go.
+        drop(tick);
+        if let Some(ws) = ws {
+            let _ = ws.close();
+        }
+        for (_, p) in pcs {
+            p.pc.close();
+        }
     }
 
     /// A fresh random connection id (one per page load).
@@ -631,6 +673,12 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// The engine for web pages (JavaScript). One per page.
 #[wasm_bindgen]
 pub struct WebEngine {
@@ -729,6 +777,14 @@ impl WebEngine {
 
     pub fn leave(&self) {
         self.e.leave()
+    }
+
+    /// Stop this engine WITHOUT leaving the room: clears its tick and closes
+    /// its socket and peer connections, so a fresh `WebEngine` on the same
+    /// `conn` resumes the seat instead of the two evicting each other
+    /// (4000 "replaced"). No more events arrive. `free()` also does this.
+    pub fn close(&self) {
+        self.e.close()
     }
 
     /// The page is going to the background (`visibilitychange` to hidden,
