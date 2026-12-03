@@ -16,6 +16,14 @@ const SOCK_PING_MS: f64 = 1000.0;
 /// …and give the socket up when nothing has arrived for this long (a phone
 /// that changed networks leaves a socket that never errors).
 const SOCK_DEAD_MS: f64 = 2500.0;
+/// …and give up a socket that has not opened (or failed) by this long after
+/// `Connect`. Browsers can leave a WebSocket in CONNECTING for minutes with no
+/// open or close (seen on staging: 118 s after an edge 1013 close), and the
+/// engine then never retries. A healthy handshake (DNS + TCP + TLS + upgrade)
+/// takes well under 2 s even on slow mobile networks; 5 s leaves room for
+/// those, is 2x `SOCK_DEAD_MS`, and gives up before the native driver's own
+/// 10 s connect timeout would.
+const SOCK_CONNECT_TIMEOUT_MS: f64 = 5_000.0;
 const RECONNECT_BACKOFF_MS: [f64; 6] = [0.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
 const PC_RETRY_MS: [f64; 5] = [1000.0, 2000.0, 4000.0, 8000.0, 10000.0];
 /// A WebRTC path that has not opened by now is rebuilt. Opens take 1.5-5 s
@@ -361,8 +369,11 @@ enum Req {
 }
 
 enum Sock {
-    Down { retry_at: f64 },
-    Connecting,
+    /// `abandoned`: the engine gave up a socket that never opened
+    /// (`SOCK_CONNECT_TIMEOUT_MS`). Until the next `Connect` (when the
+    /// drivers retire it by epoch), a late open or close from it is ignored.
+    Down { retry_at: f64, abandoned: bool },
+    Connecting { since: f64 },
     Hello,
     Up,
 }
@@ -429,7 +440,7 @@ impl Core {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
-            sock: Sock::Down { retry_at: 0.0 },
+            sock: Sock::Down { retry_at: 0.0, abandoned: false },
             ever_up: false,
             attempt: 0,
             ice: Vec::new(),
@@ -838,9 +849,19 @@ impl Core {
                 self.out.push_back(Action::SendText("ping".into()));
             }
         }
-        if let Sock::Down { retry_at } = self.sock {
+        if let Sock::Connecting { since } = self.sock {
+            if now - since > SOCK_CONNECT_TIMEOUT_MS {
+                // Never opened nor failed: count it as closed (backoff and
+                // resume as for any failed connect) and ignore it from now on.
+                self.on_socket_closed(now);
+                if let Sock::Down { abandoned, .. } = &mut self.sock {
+                    *abandoned = true;
+                }
+            }
+        }
+        if let Sock::Down { retry_at, .. } = self.sock {
             if now >= retry_at {
-                self.sock = Sock::Connecting;
+                self.sock = Sock::Connecting { since: now };
                 let url = self.url();
                 self.out.push_back(Action::Connect { url });
             }
@@ -858,6 +879,9 @@ impl Core {
     }
 
     pub fn on_socket_open(&mut self, now: f64) {
+        if matches!(self.sock, Sock::Down { abandoned: true, .. }) {
+            return;
+        }
         self.sock = Sock::Hello;
         self.last_rx = now;
         // `fresh`: this engine has never been welcomed, so if its session is
@@ -880,21 +904,32 @@ impl Core {
     }
 
     pub fn on_socket_closed(&mut self, now: f64) {
+        if matches!(self.sock, Sock::Down { abandoned: true, .. }) {
+            return;
+        }
         let was_up = matches!(self.sock, Sock::Up);
         let attempt = if was_up { 0 } else { self.attempt + 1 };
         self.attempt = attempt;
         let wait = RECONNECT_BACKOFF_MS[attempt.min(RECONNECT_BACKOFF_MS.len() - 1)];
         self.sock = Sock::Down {
             retry_at: now + wait,
+            abandoned: false,
         };
         for (_, p) in self.peers.iter_mut() {
             p.link.set_open(PathId::Ws, false, now);
         }
         // Requests in flight on the dead socket will never be answered (a
-        // join waiting for its retry fails with them).
-        self.joins.clear();
+        // join waiting for its retry fails with them). Creates/joins still
+        // held for the socket were never sent: they keep waiting (up to
+        // `OFFLINE_QUEUE_MS`) for the next one.
+        let held: BTreeSet<u32> = self.queued.iter().map(|(id, ..)| *id).collect();
+        self.joins.retain(|id, _| held.contains(id));
         self.join_retry.clear();
         for (id, kind) in std::mem::take(&mut self.reqs) {
+            if held.contains(&id) {
+                self.reqs.insert(id, kind);
+                continue;
+            }
             if kind == Req::Auth {
                 // The resume's hello sends the token we had, so the edge
                 // switches back to it whether or not it took the auth.
