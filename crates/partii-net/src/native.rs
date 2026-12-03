@@ -1157,6 +1157,98 @@ mod tests {
             .unwrap()
     }
 
+    /// The edge's silence close (4001 "nothing heard", or any 4xxx it sends): the engine
+    /// counts it as a dropped socket, reconnects at once on the same conn and its hello
+    /// resumes (`fresh: false`); the resumed welcome gives it its seat back.
+    #[test]
+    fn a_server_close_4001_reconnects_at_once_and_resumes_the_seat() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+        async fn accept(l: &tokio::net::TcpListener) -> (Ws, String) {
+            let (s, _) = tokio::time::timeout(Duration::from_secs(3), l.accept()).await.expect("no reconnect").unwrap();
+            let path = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let p2 = path.clone();
+            let ws = tokio_tungstenite::accept_hdr_async(s, move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                *p2.lock().unwrap() = req.uri().to_string();
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let p = path.lock().unwrap().clone();
+            (ws, p)
+        }
+        async fn hello(ws: &mut Ws) -> serde_json::Value {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), ws.next()).await.expect("no hello") {
+                    Some(Ok(Message::Text(t))) if t.as_str() != "ping" => return serde_json::from_str(t.as_str()).unwrap(),
+                    Some(Ok(_)) => continue,
+                    other => panic!("socket ended before hello: {other:?}"),
+                }
+            }
+        }
+        let room = serde_json::json!({
+            "code": "ABCDE", "game": "g", "host": 1, "you": 2, "joinable": true, "max_members": 8, "meta": null,
+            "members": [1, 2].iter().map(|m| serde_json::json!({"mid": m, "kind": "game", "name": "", "meta": null, "status": "active"})).collect::<Vec<_>>()
+        });
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_l.local_addr().unwrap();
+        std_l.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            rt().block_on(async move {
+                let l = tokio::net::TcpListener::from_std(std_l).unwrap();
+                let (mut ws, path1) = accept(&l).await;
+                let h1 = hello(&mut ws).await;
+                let w = serde_json::json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": [], "room": room});
+                ws.send(Message::text(w.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ws.send(Message::Close(Some(CloseFrame { code: CloseCode::from(4001), reason: "nothing heard".into() })))
+                    .await
+                    .unwrap();
+                let closed = Instant::now();
+                let (mut ws2, path2) = accept(&l).await;
+                let gap = closed.elapsed();
+                let h2 = hello(&mut ws2).await;
+                ws2.send(Message::text(w.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                (path1, h1, path2, h2, gap)
+            })
+        });
+        let eng = super::Engine::start(crate::core::Config {
+            edge: format!("http://{addr}"),
+            key: "pk".into(),
+            conn: "cccccccccccccccccccccccc".into(),
+            client: "test".into(),
+            no_webrtc: true,
+            away: true,
+            ..Default::default()
+        });
+        let mut ev = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(4) {
+            if let Some(e) = eng.next_event(Duration::from_millis(100)) {
+                ev.push(e);
+            }
+            if server.is_finished() {
+                break;
+            }
+        }
+        let (path1, h1, path2, h2, gap) = server.join().unwrap();
+        ev.extend(eng.poll());
+        // Same conn both times; the second hello resumes.
+        assert!(path1.contains("conn=cccccccccccccccccccccccc"), "{path1}");
+        assert_eq!(path1, path2);
+        assert_eq!(h1["t"], "hello");
+        assert_eq!(h2["t"], "hello");
+        assert_eq!(h2["fresh"], false, "{h2}");
+        // At once: the first retry after a socket that was up has no backoff.
+        assert!(gap < Duration::from_millis(1000), "{gap:?}");
+        let onlines = ev.iter().filter(|e| matches!(e, crate::core::Event::Online { resumed: true, .. })).count();
+        assert!(onlines >= 2, "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, crate::core::Event::Offline)), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, crate::core::Event::RoomClosed { .. })), "{ev:?}");
+    }
+
     #[test]
     fn post_leave_sends_the_leave_and_reads_a_2xx() {
         rt().block_on(async {
