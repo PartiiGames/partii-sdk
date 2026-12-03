@@ -2341,3 +2341,146 @@ fn relay_frames_split_on_count_size_and_class_keeping_order() {
     assert_eq!(unpack(&frames[1]), vec![mixed[1].clone(), mixed[3].clone()]);
     assert!(frames.iter().all(|f| f[1..3] == [0, 9]));
 }
+
+// ── Session socket connect timeout ──
+
+fn connects(actions: &[Action]) -> usize {
+    actions.iter().filter(|a| matches!(a, Action::Connect { .. })).count()
+}
+
+#[test]
+fn a_socket_stuck_connecting_is_given_up_and_retried_with_backoff() {
+    // The edge closed an up socket (1013): the retry is immediate, and its
+    // WebSocket then never fires open or close.
+    let mut c = core(true);
+    online(&mut c, "ws");
+    c.on_socket_closed(1_000.0);
+    c.drain();
+    c.tick(1_000.0);
+    assert_eq!(connects(&c.drain()), 1, "first retry is immediate");
+    c.tick(1_000.0 + SOCK_CONNECT_TIMEOUT_MS);
+    assert!(c.drain().is_empty(), "still waiting at the timeout");
+    let gave_up = 1_000.0 + SOCK_CONNECT_TIMEOUT_MS + 10.0;
+    c.tick(gave_up);
+    assert_eq!(connects(&c.drain()), 0, "a failed connect backs off");
+    assert!(matches!(c.sock, Sock::Down { abandoned: true, .. }));
+    c.tick(gave_up + RECONNECT_BACKOFF_MS[1] - 10.0);
+    assert!(c.drain().is_empty());
+    c.tick(gave_up + RECONNECT_BACKOFF_MS[1]);
+    assert_eq!(connects(&c.drain()), 1, "a new attempt per the backoff");
+    // The new socket opens and the session resumes.
+    c.on_socket_open(gave_up + 300.0);
+    assert!(texts(&c.drain()).iter().any(|t| t["t"] == "hello"));
+    c.on_text(r#"{"t":"welcome","resumed":true,"relay":"ws","ice_servers":[]}"#, gave_up + 310.0);
+    assert!(c.online());
+}
+
+#[test]
+fn a_late_open_or_close_from_an_abandoned_socket_is_ignored() {
+    let mut c = core(true);
+    c.tick(0.0);
+    assert_eq!(connects(&c.drain()), 1);
+    let t = SOCK_CONNECT_TIMEOUT_MS + 1.0;
+    c.tick(t);
+    c.drain();
+    assert!(matches!(c.sock, Sock::Down { abandoned: true, .. }));
+    let attempt = c.attempt;
+    c.on_socket_open(t + 5.0);
+    assert!(c.drain().is_empty(), "no hello on the abandoned socket");
+    c.on_socket_closed(t + 6.0);
+    assert!(c.drain().is_empty());
+    assert_eq!(c.attempt, attempt, "a late close does not back off again");
+    assert!(matches!(c.sock, Sock::Down { abandoned: true, .. }));
+    // The backoff still runs and the next socket works as usual.
+    c.tick(t + RECONNECT_BACKOFF_MS[attempt]);
+    assert_eq!(connects(&c.drain()), 1);
+    c.on_socket_open(t + 300.0);
+    assert!(texts(&c.drain()).iter().any(|t| t["t"] == "hello"));
+    // A close of the live socket is a real close again.
+    c.on_socket_closed(t + 400.0);
+    assert_eq!(c.attempt, attempt + 1);
+}
+
+#[test]
+fn a_socket_that_opens_before_the_timeout_is_kept() {
+    let mut c = core(true);
+    c.tick(0.0);
+    assert_eq!(connects(&c.drain()), 1);
+    c.tick(SOCK_CONNECT_TIMEOUT_MS - 10.0);
+    assert!(c.drain().is_empty());
+    c.on_socket_open(SOCK_CONNECT_TIMEOUT_MS - 5.0);
+    assert!(texts(&c.drain()).iter().any(|t| t["t"] == "hello"));
+    // Past the connect timeout: the open socket is under the keepalive
+    // rules (Hello), not the connect timeout.
+    c.tick(SOCK_CONNECT_TIMEOUT_MS + 100.0);
+    let acts = c.drain();
+    assert_eq!(connects(&acts), 0);
+    assert!(matches!(c.sock, Sock::Hello));
+    c.on_text(
+        r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#,
+        SOCK_CONNECT_TIMEOUT_MS + 200.0,
+    );
+    assert!(c.online());
+}
+
+// ── A held create/join has exactly one outcome ──
+
+fn outcomes(evs: &[Event], id: u32) -> (usize, usize) {
+    let failed = evs.iter().filter(|e| matches!(e, Event::Failed { req, .. } if *req == id)).count();
+    let joined = evs.iter().filter(|e| matches!(e, Event::Joined { req, .. } if *req == id)).count();
+    (failed, joined)
+}
+
+/// A join made while Partii is unreachable; connects keep hanging (and are
+/// given up per `SOCK_CONNECT_TIMEOUT_MS`) until the socket comes up at `up`.
+fn held_join_until(up: f64) -> (Core, u32, Vec<Event>, Vec<Value>) {
+    let mut c = core(true);
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    let mut evs = events(&c.drain());
+    let mut sent = Vec::new();
+    let mut t = 0.0;
+    while t < up {
+        c.tick(t);
+        evs.extend(events(&c.drain()));
+        t += 10.0;
+    }
+    // Whatever attempt is current opens now.
+    if !matches!(c.sock, Sock::Connecting { .. }) {
+        c.sock = Sock::Connecting { since: up };
+    }
+    c.on_socket_open(up);
+    c.on_text(r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#, up);
+    let acts = c.drain();
+    evs.extend(events(&acts));
+    sent.extend(texts(&acts));
+    (c, id, evs, sent)
+}
+
+#[test]
+fn a_held_join_whose_socket_comes_up_in_time_succeeds_once() {
+    let (mut c, id, mut evs, sent) = held_join_until(9_000.0);
+    assert_eq!(sent.iter().filter(|t| t["t"] == "join" && t["id"] == id).count(), 1);
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(2, &[1, 2])}).to_string(), 9_100.0);
+    evs.extend(events(&c.drain()));
+    // Past the offline deadline: nothing more for it.
+    for t in [11_000.0, 20_000.0] {
+        c.tick(t);
+        evs.extend(events(&c.drain()));
+    }
+    assert_eq!(outcomes(&evs, id), (0, 1), "one success, no failure");
+}
+
+#[test]
+fn a_held_join_whose_socket_comes_up_late_fails_once_and_is_not_sent() {
+    let (mut c, id, mut evs, sent) = held_join_until(11_000.0);
+    assert_eq!(outcomes(&evs, id), (1, 0), "failed once at the deadline");
+    assert!(sent.iter().all(|t| t["t"] != "join"), "not sent after failing");
+    // It was never sent, so no reply can come; a later drop and the
+    // backoff after it fail nothing again.
+    c.on_socket_closed(12_000.0);
+    evs.extend(events(&c.drain()));
+    c.tick(30_000.0);
+    evs.extend(events(&c.drain()));
+    assert_eq!(outcomes(&evs, id), (1, 0), "no late success, no second failure");
+    assert!(c.room().is_none());
+}
