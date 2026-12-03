@@ -3073,10 +3073,6 @@ fn leave_during_a_reconnect_on_an_older_edge_never_takes_the_seat_back() {
     assert!(events(&acts).iter().all(|e| !matches!(e, Event::Resumed { .. } | Event::PeerConnected { .. })));
 }
 
-fn connects(actions: &[Action]) -> usize {
-    actions.iter().filter(|a| matches!(a, Action::Connect { .. })).count()
-}
-
 #[test]
 fn leave_during_a_reconnect_cancels_the_pending_reconnect_and_never_resumes_the_seat() {
     // Down with a reconnect pending (backoff) when the game leaves: the leave goes
