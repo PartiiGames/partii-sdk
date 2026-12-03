@@ -1463,9 +1463,16 @@ impl Core {
             // The edge still holds the room this engine left (the leave died
             // with the old socket): leave it again rather than take it back.
             // Once on the edge, whichever of this and a POST lands first.
+            // A leave still on its way rides this socket under its own id,
+            // so the ack ends it (the POST, if sent, stays the backstop).
             let code = still_in.unwrap_or_default();
-            let id = self.next_req;
-            self.next_req += 1;
+            let id = match &self.leaving {
+                Some(l) if l.code == code => l.req,
+                _ => {
+                    self.next_req += 1;
+                    self.next_req - 1
+                }
+            };
             self.reqs.insert(id, Req::Leave);
             self.text(json!({"t": "leave", "code": code, "id": id}));
             let relay = self.relay.clone();

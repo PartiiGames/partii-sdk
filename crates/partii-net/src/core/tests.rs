@@ -3014,3 +3014,36 @@ fn leave_on_an_older_edge_is_exactly_as_before() {
     assert!(posts(&acts).is_empty());
     assert!(posts(&run(&mut c, 0.0, 2_000.0)).is_empty());
 }
+
+#[test]
+fn leave_during_a_resume_handshake_posts_and_rides_the_resumed_socket() {
+    // sandii's flood run (staging, room DQPBM): the host's socket died (1006), the
+    // engine reconnected and sent its hello, and the game called leave() before the
+    // welcome came back. The leave used to fail `offline` unsent, and the welcome's
+    // room was taken back (guests saw the host's links come up again, then
+    // host_lost a minute later).
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    c.on_socket_closed(1_000.0);
+    c.tick(1_000.0);
+    c.on_socket_open(1_001.0);
+    c.drain(); // the hello
+    let id = c.leave();
+    let acts = c.drain();
+    assert!(texts(&acts).iter().all(|t| t["t"] != "leave"), "not on a socket still in its hello");
+    assert_eq!(posts(&acts).len(), 1, "the POST goes at once");
+    assert!(events(&acts).iter().all(|e| !matches!(e, Event::Failed { .. })));
+    c.on_text(
+        &json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": [], "leave_ack": true, "room": room(1, &[1, 2])}).to_string(),
+        1_100.0,
+    );
+    let acts = c.drain();
+    let sent = texts(&acts);
+    assert_eq!(sent.iter().filter(|t| t["t"] == "leave").count(), 1);
+    assert_eq!(sent.iter().find(|t| t["t"] == "leave").unwrap()["id"], id);
+    assert!(c.room().is_none() && c.link(2).is_none(), "the room isn't taken back");
+    assert!(events(&acts).iter().all(|e| !matches!(e, Event::Resumed { .. } | Event::PeerConnected { .. })));
+    c.on_text(&json!({"t": "ok", "id": id, "left": false}).to_string(), 1_150.0);
+    assert!(!c.leaving());
+    assert_eq!(c.leave_landed(), Some(true));
+}
