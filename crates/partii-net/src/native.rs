@@ -354,7 +354,7 @@ async fn actor(
     let now = || start.elapsed().as_secs_f64() * 1000.0;
     let mut core = Core::new(cfg);
     let (io_tx, io_rx) = async_channel::unbounded::<Io>();
-    let mut sock_out: Option<async_channel::Sender<Message>> = None;
+    let mut sock_out: Option<SockOut> = None;
     let mut sock_epoch = 0u64;
     let mut pcs: HashMap<(u16, PathId), PcHandle> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS as u64));
@@ -468,18 +468,22 @@ async fn actor(
             match a {
                 Action::Connect { url } => {
                     sock_epoch += 1;
-                    let (tx, rx) = async_channel::unbounded();
-                    sock_out = Some(tx);
-                    tokio::spawn(socket(url, sock_epoch, rx, io_tx.clone()));
+                    let (text_tx, text_rx) = async_channel::unbounded();
+                    let (bulk_tx, bulk_rx) = async_channel::unbounded();
+                    sock_out = Some(SockOut {
+                        text: text_tx,
+                        bulk: bulk_tx,
+                    });
+                    tokio::spawn(socket(url, sock_epoch, text_rx, bulk_rx, io_tx.clone()));
                 }
                 Action::SendText(t) => {
                     if let Some(s) = &sock_out {
-                        let _ = s.try_send(Message::text(t));
+                        let _ = s.text.try_send(Message::text(t));
                     }
                 }
                 Action::SendBinary(b) => {
                     if let Some(s) = &sock_out {
-                        let _ = s.try_send(Message::binary(b));
+                        let _ = s.bulk.try_send(Message::binary(b));
                     }
                 }
                 Action::CreatePc {
@@ -714,10 +718,46 @@ fn apply_other(
     true
 }
 
+/// The session socket's two send queues. Text frames (pings, requests,
+/// the leave) go ahead of relay bytes: under a relay flood bigger than the
+/// link, one queue held a ping behind seconds of frames, the edge's pong came
+/// late, and the engine gave the socket up as silent (`SOCK_DEAD_MS`, 2.5 s)
+/// every few seconds, with any leave queued on it (sandii, staging,
+/// 2026-12-03). A text frame now waits for at most the one frame being
+/// written. Relay frames stay in order among themselves, as do text frames;
+/// a text frame may now pass relay frames queued before it.
+struct SockOut {
+    text: async_channel::Sender<Message>,
+    bulk: async_channel::Sender<Message>,
+}
+
+/// Write queued frames to `sink` until a queue closes or a write fails:
+/// every waiting text frame before the next relay frame.
+async fn write_frames<S>(
+    sink: &mut S,
+    text: &async_channel::Receiver<Message>,
+    bulk: &async_channel::Receiver<Message>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    loop {
+        let m = tokio::select! {
+            biased;
+            m = text.recv() => m,
+            m = bulk.recv() => m,
+        };
+        let Ok(m) = m else { break };
+        if sink.send(m).await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn socket(
     url: String,
     epoch: u64,
-    out: async_channel::Receiver<Message>,
+    text: async_channel::Receiver<Message>,
+    bulk: async_channel::Receiver<Message>,
     io: async_channel::Sender<Io>,
 ) {
     let conn = tokio::time::timeout(
@@ -734,11 +774,7 @@ async fn socket(
     let (mut sink, mut stream) = ws.split();
     let _ = io.send(Io::SockOpen(epoch)).await;
     let writer = async {
-        while let Ok(m) = out.recv().await {
-            if sink.send(m).await.is_err() {
-                break;
-            }
-        }
+        write_frames(&mut sink, &text, &bulk).await;
         let _ = sink.close().await;
     };
     let reader = async {
@@ -1071,9 +1107,10 @@ fn selected_pair(report: &RTCStatsReport) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::post_leave;
+    use super::{post_leave, write_frames};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
 
     /// A one-shot HTTP server on 127.0.0.1: answers `status` (or never, for
     /// None) and hands back the request it read.
@@ -1157,6 +1194,114 @@ mod tests {
                 took < Duration::from_millis(crate::core::LEAVE_MAX_MS as u64),
                 "{took:?}"
             );
+        });
+    }
+
+    /// A link that writes one frame per `per` (sandii's flood: ~1100 relay
+    /// frames a second against a slower link), recording when each went.
+    fn slow_link(
+        per: Duration,
+        log: std::sync::Arc<std::sync::Mutex<Vec<(Instant, bool)>>>,
+    ) -> impl futures_util::Sink<Message, Error = ()> + Unpin {
+        Box::pin(futures_util::sink::unfold((), move |(), m: Message| {
+            let log = log.clone();
+            async move {
+                tokio::time::sleep(per).await;
+                log.lock().unwrap().push((Instant::now(), m.is_text()));
+                Ok::<(), ()>(())
+            }
+        }))
+    }
+
+    #[test]
+    fn a_ping_never_waits_behind_a_relay_flood() {
+        rt().block_on(async {
+            let (text_tx, text_rx) = async_channel::unbounded();
+            let (bulk_tx, bulk_rx) = async_channel::unbounded();
+            // Four seconds of relay frames already queued on a 1 ms-a-frame link:
+            // in one queue the ping would wait them all out, past SOCK_DEAD_MS.
+            for _ in 0..4_000 {
+                bulk_tx.try_send(Message::binary(vec![0u8; 800])).unwrap();
+            }
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut sink = slow_link(Duration::from_millis(1), log.clone());
+            let writer = tokio::spawn(async move {
+                write_frames(&mut sink, &text_rx, &bulk_rx).await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let asked = Instant::now();
+            text_tx.try_send(Message::text("ping")).unwrap();
+            // The edge answers a ping as soon as it reads it; the engine needs that
+            // pong inside SOCK_DEAD_MS. The ping goes after at most the frame in flight.
+            let sent = loop {
+                if let Some((t, _)) = log.lock().unwrap().iter().find(|(_, text)| *text) {
+                    break *t;
+                }
+                assert!(
+                    asked.elapsed() < Duration::from_millis(2_500),
+                    "ping still queued behind the flood"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            let waited = sent.duration_since(asked);
+            assert!(
+                waited < Duration::from_millis(100),
+                "ping waited {waited:?}"
+            );
+            let before = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, text)| !*text && *t < sent)
+                .count();
+            assert!(
+                before < 4_000 / 10,
+                "the relay backlog was mostly still queued when the ping went ({before} sent)"
+            );
+            drop(text_tx);
+            drop(bulk_tx);
+            writer.abort();
+        });
+    }
+
+    #[test]
+    fn frames_of_one_kind_stay_in_order() {
+        rt().block_on(async {
+            let (text_tx, text_rx) = async_channel::unbounded();
+            let (bulk_tx, bulk_rx) = async_channel::unbounded();
+            for i in 0..50u8 {
+                bulk_tx.try_send(Message::binary(vec![i])).unwrap();
+                if i % 10 == 0 {
+                    text_tx.try_send(Message::text(format!("{i}"))).unwrap();
+                }
+            }
+            drop(text_tx);
+            drop(bulk_tx);
+            let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let g = got.clone();
+            let mut sink = Box::pin(futures_util::sink::unfold((), move |(), m: Message| {
+                let g = g.clone();
+                async move {
+                    g.lock().unwrap().push(m);
+                    Ok::<(), ()>(())
+                }
+            }));
+            write_frames(&mut sink, &text_rx, &bulk_rx).await;
+            let got = got.lock().unwrap();
+            let texts: Vec<String> = got
+                .iter()
+                .filter(|m| m.is_text())
+                .map(|m| m.to_text().unwrap().to_string())
+                .collect();
+            assert_eq!(texts, vec!["0", "10", "20", "30", "40"]);
+            // The queues close together (the socket is going): whatever text was
+            // waiting went first; relay frames written are in order.
+            let bins: Vec<u8> = got
+                .iter()
+                .filter(|m| m.is_binary())
+                .map(|m| m.clone().into_data()[0])
+                .collect();
+            assert!(bins.windows(2).all(|w| w[0] < w[1]), "{bins:?}");
         });
     }
 }
