@@ -1068,3 +1068,95 @@ fn selected_pair(report: &RTCStatsReport) -> Value {
         "remote": cand(&pair.remote_candidate_id),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::post_leave;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A one-shot HTTP server on 127.0.0.1: answers `status` (or never, for
+    /// None) and hands back the request it read.
+    async fn server(status: Option<&'static str>) -> (String, tokio::task::JoinHandle<String>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/leave", l.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut n = 0;
+            loop {
+                let k = s.read(&mut buf[n..]).await.unwrap_or(0);
+                n += k;
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                if k == 0 || text.contains("\r\n\r\n{") && text.ends_with('}') {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            match status {
+                Some(st) => {
+                    let body = "{}";
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {st}\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                None => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+            req
+        });
+        (url, task)
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn post_leave_sends_the_leave_and_reads_a_2xx() {
+        rt().block_on(async {
+            let (url, task) = server(Some("200 OK")).await;
+            let body = r#"{"conn":"cccccccccccccccccccc","key":"pk","code":"ABCDE"}"#;
+            assert!(post_leave(&url, body).await);
+            let req = task.await.unwrap();
+            assert!(req.starts_with("POST /v1/leave HTTP/1.1\r\n"), "{req}");
+            assert!(req.contains("Content-Type: text/plain\r\n"));
+            assert!(req.contains(&format!("Content-Length: {}\r\n", body.len())));
+            assert!(req.ends_with(body));
+        });
+    }
+
+    #[test]
+    fn post_leave_is_false_on_an_error_status_or_no_server() {
+        rt().block_on(async {
+            let (url, task) = server(Some("401 Unauthorized")).await;
+            assert!(!post_leave(&url, "{}").await);
+            let _ = task.await;
+            // Nothing listening there now.
+            assert!(!post_leave(&url, "{}").await);
+            assert!(!post_leave("ftp://x/v1/leave", "{}").await);
+        });
+    }
+
+    #[test]
+    fn post_leave_gives_up_inside_the_leave_bound() {
+        rt().block_on(async {
+            let (url, _task) = server(None).await;
+            let t0 = Instant::now();
+            assert!(!post_leave(&url, "{}").await);
+            let took = t0.elapsed();
+            assert!(
+                took < Duration::from_millis(crate::core::LEAVE_MAX_MS as u64),
+                "{took:?}"
+            );
+        });
+    }
+}

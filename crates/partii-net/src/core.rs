@@ -485,6 +485,10 @@ pub struct Core {
     /// `Some(false)` not known to have landed, `None` none yet or one on
     /// its way.
     leave_landed: Option<bool>,
+    /// Left with the socket down on an edge that takes `POST /v1/leave`:
+    /// no reconnect (so no resume of the seat just left) until the game
+    /// asks for a room again (`create` / `join`).
+    parked: bool,
 }
 
 impl Core {
@@ -524,6 +528,7 @@ impl Core {
             leaving: None,
             left_code: None,
             leave_landed: None,
+            parked: false,
         }
     }
 
@@ -620,6 +625,10 @@ impl Core {
         self.next_req += 1;
         self.reqs.insert(id, kind);
         v["id"] = json!(id);
+        if matches!(kind, Req::Create | Req::Join) {
+            // A room again: reconnect if a leave parked the socket.
+            self.parked = false;
+        }
         if self.online() {
             self.text(v);
         } else if matches!(kind, Req::Create | Req::Join) {
@@ -763,6 +772,11 @@ impl Core {
                     posted: false,
                 });
                 if !up {
+                    // The POST carries it: a socket that is down stays down
+                    // (one mid-handshake finishes, and the leave rides it).
+                    if matches!(self.sock, Sock::Down { .. }) {
+                        self.parked = true;
+                    }
                     self.post_leave();
                 }
                 id
@@ -1028,7 +1042,7 @@ impl Core {
             }
         }
         if let Sock::Down { retry_at, .. } = self.sock {
-            if now >= retry_at {
+            if now >= retry_at && !self.parked {
                 self.sock = Sock::Connecting { since: now };
                 let url = self.url();
                 self.out.push_back(Action::Connect { url });
@@ -1128,7 +1142,11 @@ impl Core {
         if was_up {
             self.emit(Event::Offline);
         }
-        // A leave the socket never acked: by POST now, not after LEAVE_ACK_MS.
+        // A leave the socket never acked: by POST now, not after LEAVE_ACK_MS,
+        // and no reconnect that could resume the seat just left.
+        if self.leaving.is_some() {
+            self.parked = true;
+        }
         self.post_leave();
     }
 

@@ -2977,6 +2977,9 @@ fn a_resume_that_finds_the_left_room_leaves_it_again_instead_of_taking_it_back()
     let mut c = leave_host(true);
     c.tick(1_000.0);
     c.on_socket_closed(1_000.0);
+    // The reconnect is already under way (connecting) when the game leaves.
+    c.tick(1_000.0);
+    assert_eq!(connects(&c.drain()), 1);
     c.leave();
     c.drain();
     c.on_leave_posted(false);
@@ -3068,4 +3071,78 @@ fn leave_during_a_reconnect_on_an_older_edge_never_takes_the_seat_back() {
     assert_eq!(texts(&acts).iter().filter(|t| t["t"] == "leave" && t["code"] == "ABCDE").count(), 1, "the leave goes on the resumed socket");
     assert!(c.room().is_none() && c.link(2).is_none());
     assert!(events(&acts).iter().all(|e| !matches!(e, Event::Resumed { .. } | Event::PeerConnected { .. })));
+}
+
+fn connects(actions: &[Action]) -> usize {
+    actions.iter().filter(|a| matches!(a, Action::Connect { .. })).count()
+}
+
+#[test]
+fn leave_during_a_reconnect_cancels_the_pending_reconnect_and_never_resumes_the_seat() {
+    // Down with a reconnect pending (backoff) when the game leaves: the leave goes
+    // by POST at once and the pending reconnect is cancelled, so no resume can take
+    // the seat back.
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    c.on_socket_closed(1_000.0);
+    c.drain();
+    c.leave();
+    assert_eq!(posts(&c.drain()).len(), 1);
+    let later = run(&mut c, 1_000.0, 30_000.0);
+    assert_eq!(connects(&later), 0, "no reconnect after leave()");
+    assert!(c.room().is_none());
+    assert!(events(&later).iter().all(|e| !matches!(e, Event::Resumed { .. } | Event::Online { .. } | Event::PeerConnected { .. })));
+    // The game asks for a room again: the engine connects for it.
+    c.create("g", Some(4), "game", "H", Value::Null);
+    c.tick(30_100.0);
+    assert_eq!(connects(&c.drain()), 1);
+
+    // The socket drops while the leave waits for its ack: POST, and no reconnect either.
+    let mut d = leave_host(true);
+    d.tick(1_000.0);
+    d.leave();
+    d.drain();
+    d.on_socket_closed(1_050.0);
+    assert_eq!(posts(&d.drain()).len(), 1);
+    assert_eq!(connects(&run(&mut d, 1_050.0, 20_000.0)), 0);
+}
+
+#[test]
+fn leave_acked_or_posted_is_always_over_inside_the_bound() {
+    // Acked at any point before LEAVE_ACK_MS: over then, no POST.
+    for ack_at in [10.0, 150.0, LEAVE_ACK_MS - 1.0] {
+        let mut c = leave_host(true);
+        c.tick(1_000.0);
+        let id = c.leave();
+        c.drain();
+        c.tick(1_000.0 + ack_at);
+        c.on_text(&json!({"t": "ok", "id": id, "left": true, "code": "ABCDE"}).to_string(), 1_000.0 + ack_at);
+        assert!(!c.leaving());
+        assert_eq!(c.leave_landed(), Some(true));
+        assert!(posts(&run(&mut c, 1_000.0 + ack_at, 2_000.0)).is_empty());
+    }
+    // No ack: the POST at LEAVE_ACK_MS; the leave is over by LEAVE_MAX_MS whether
+    // the POST answers ok, fails, or never answers.
+    for answer in [Some(true), Some(false), None] {
+        let mut c = leave_host(true);
+        c.tick(1_000.0);
+        c.leave();
+        c.drain();
+        let mut t = 1_000.0;
+        let mut posted_at = None;
+        while c.leaving() && t < 1_000.0 + LEAVE_MAX_MS + 100.0 {
+            t += TICK_MS;
+            c.tick(t);
+            if !posts(&c.drain()).is_empty() {
+                posted_at = Some(t - 1_000.0);
+                if let Some(ok) = answer {
+                    c.on_leave_posted(ok);
+                }
+            }
+        }
+        assert_eq!(posted_at, Some(LEAVE_ACK_MS));
+        assert!(!c.leaving());
+        assert!(t - 1_000.0 <= LEAVE_MAX_MS, "over in {} ms", t - 1_000.0);
+        assert_eq!(c.leave_landed(), Some(answer == Some(true)));
+    }
 }
