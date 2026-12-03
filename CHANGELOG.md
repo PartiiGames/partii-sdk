@@ -7,6 +7,7 @@
   - A socket that resumes while the edge still holds the room this engine left leaves it again instead of taking it back.
   - Native: **pings and requests no longer queue behind relay bytes.** The session socket keeps text frames (pings, requests, the leave) in their own queue, written before the next relay frame. A host flooding the relay faster than its link used to hold its pings seconds behind the flood, miss the edge's pong, and drop the socket as silent every few seconds.
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
+- `partii-net`: **the conn leaves the URL.** The session socket now opens `wss://<edge>/v1/connect` and offers the conn as a subprotocol (`Sec-WebSocket-Protocol: partii.v1, partii.conn.<conn>`; on the web, the protocols argument of `new WebSocket`). The conn resumes a session, so it no longer sits in URLs that land in request logs. **Needs an edge that answers `partii.v1`** (partii's PROTOCOL.md "Connecting"): like a browser, the native client refuses a 101 that names no subprotocol. For drivers: `Action::Connect { url, protocols }` and `Core::protocols()`.
 
 ## 0.2.1 (2026-11-25)
 

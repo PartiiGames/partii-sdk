@@ -466,7 +466,7 @@ async fn actor(
         }
         for a in core.drain() {
             match a {
-                Action::Connect { url } => {
+                Action::Connect { url, protocols } => {
                     sock_epoch += 1;
                     let (text_tx, text_rx) = async_channel::unbounded();
                     let (bulk_tx, bulk_rx) = async_channel::unbounded();
@@ -474,7 +474,14 @@ async fn actor(
                         text: text_tx,
                         bulk: bulk_tx,
                     });
-                    tokio::spawn(socket(url, sock_epoch, text_rx, bulk_rx, io_tx.clone()));
+                    tokio::spawn(socket(
+                        url,
+                        protocols,
+                        sock_epoch,
+                        text_rx,
+                        bulk_rx,
+                        io_tx.clone(),
+                    ));
                 }
                 Action::SendText(t) => {
                     if let Some(s) = &sock_out {
@@ -753,18 +760,43 @@ async fn write_frames<S>(
     }
 }
 
+/// The upgrade request: the URL (no conn in it) plus `Sec-WebSocket-Protocol`
+/// offering `protocols` (`partii.v1`, `partii.conn.<conn>`). tungstenite then
+/// requires the answer to name one of them, as a browser does.
+fn ws_request(
+    url: &str,
+    protocols: &[String],
+) -> Result<
+    tokio_tungstenite::tungstenite::handshake::client::Request,
+    tokio_tungstenite::tungstenite::Error,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    let mut req = url.into_client_request()?;
+    if !protocols.is_empty() {
+        let v = HeaderValue::from_str(&protocols.join(", "))?;
+        req.headers_mut().insert("Sec-WebSocket-Protocol", v);
+    }
+    Ok(req)
+}
+
 async fn socket(
     url: String,
+    protocols: Vec<String>,
     epoch: u64,
     text: async_channel::Receiver<Message>,
     bulk: async_channel::Receiver<Message>,
     io: async_channel::Sender<Io>,
 ) {
+    let Ok(req) = ws_request(&url, &protocols) else {
+        let _ = io.send(Io::SockClosed(epoch)).await;
+        return;
+    };
     let conn = tokio::time::timeout(
         Duration::from_secs(10),
         // No Nagle: relay frames are small and latency-bound; Nagle held
         // each behind the previous one's ACK (delayed ACKs: up to ~40 ms).
-        tokio_tungstenite::connect_async_with_config(&url, None, true),
+        tokio_tungstenite::connect_async_with_config(req, None, true),
     )
     .await;
     let Ok(Ok((ws, _))) = conn else {
@@ -1107,7 +1139,7 @@ fn selected_pair(report: &RTCStatsReport) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{post_leave, write_frames};
+    use super::{post_leave, socket, write_frames, Io};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -1155,6 +1187,75 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// A one-shot WebSocket server on 127.0.0.1: hands back the upgrade's path
+    /// and its Sec-WebSocket-Protocol, and answers `partii.v1` when `answer`.
+    async fn ws_server(answer: bool) -> (String, tokio::sync::oneshot::Receiver<(String, String)>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/connect", l.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let cb = move |req: &Request, mut res: Response| {
+                let offered = req
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let _ = tx.send((req.uri().to_string(), offered));
+                if answer {
+                    res.headers_mut()
+                        .insert("sec-websocket-protocol", "partii.v1".parse().unwrap());
+                }
+                Ok(res)
+            };
+            if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(s, cb).await {
+                use futures_util::StreamExt;
+                while let Some(Ok(_)) = ws.next().await {}
+            }
+        });
+        (url, rx)
+    }
+
+    async fn open(url: String, answer_wait: Duration) -> Option<Io> {
+        let conn = "cccccccccccccccccccc";
+        let protocols = vec![
+            "partii.v1".to_string(),
+            format!("partii.conn.{conn}"),
+        ];
+        let (_text_tx, text_rx) = async_channel::unbounded();
+        let (_bulk_tx, bulk_rx) = async_channel::unbounded();
+        let (io_tx, io_rx) = async_channel::unbounded();
+        tokio::spawn(socket(url, protocols, 7, text_rx, bulk_rx, io_tx));
+        let got = tokio::time::timeout(answer_wait, io_rx.recv()).await;
+        got.ok().and_then(|r| r.ok())
+    }
+
+    #[test]
+    fn the_socket_offers_the_conn_as_a_subprotocol_never_in_the_url() {
+        rt().block_on(async {
+            let (url, seen) = ws_server(true).await;
+            let first = open(url, Duration::from_secs(5)).await;
+            assert!(matches!(first, Some(Io::SockOpen(7))), "socket did not open");
+            let (path, offered) = seen.await.unwrap();
+            assert_eq!(path, "/v1/connect");
+            assert!(!path.contains('?') && !path.contains("cccc"), "conn in the URL: {path}");
+            assert_eq!(offered, "partii.v1, partii.conn.cccccccccccccccccccc");
+        });
+    }
+
+    #[test]
+    fn an_edge_that_names_no_subprotocol_is_a_failed_connect() {
+        // An edge from before the subprotocol: the handshake fails as it would in
+        // a browser, so the edge half ships first (docs/PROTOCOL.md "Connecting").
+        rt().block_on(async {
+            let (url, _seen) = ws_server(false).await;
+            let first = open(url, Duration::from_secs(5)).await;
+            assert!(matches!(first, Some(Io::SockClosed(7))), "expected a failed connect");
+        });
     }
 
     #[test]

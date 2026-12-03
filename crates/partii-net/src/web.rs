@@ -67,7 +67,7 @@ fn perform(sh: &Shared) {
         }
         for a in actions {
             match a {
-                Action::Connect { url } => connect(sh, url),
+                Action::Connect { url, protocols } => connect(sh, url, protocols),
                 Action::SendText(t) => {
                     if let Some(ws) = &sh.borrow().ws {
                         let _ = ws.send_with_str(&t);
@@ -164,8 +164,10 @@ fn post_leave(sh: &Shared, url: String, body: String) {
     });
 }
 
-fn connect(sh: &Shared, url: String) {
-    let Ok(ws) = WebSocket::new(&url) else {
+fn connect(sh: &Shared, url: String, protocols: Vec<String>) {
+    // The conn rides in the subprotocol list (`partii.conn.<conn>`), never the URL.
+    let offered: Array = protocols.iter().map(|p| JsValue::from_str(p)).collect();
+    let Ok(ws) = WebSocket::new_with_str_sequence(&url, &offered) else {
         sh.borrow_mut().core.on_socket_closed(now());
         return;
     };

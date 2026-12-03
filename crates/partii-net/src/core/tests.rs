@@ -63,13 +63,39 @@ fn events(actions: &[Action]) -> Vec<Event> {
 
 #[test]
 fn derives_the_socket_url() {
-    assert_eq!(
-        core(true).url(),
-        format!("wss://edge.example/v1/connect?conn={}", "c".repeat(20))
-    );
+    assert_eq!(core(true).url(), "wss://edge.example/v1/connect");
     let mut c = core(true);
     c.cfg.edge = "http://127.0.0.1:8787/".into();
-    assert!(c.url().starts_with("ws://127.0.0.1:8787/v1/connect?conn="));
+    assert_eq!(c.url(), "ws://127.0.0.1:8787/v1/connect");
+}
+
+#[test]
+fn the_conn_rides_in_the_subprotocols_never_the_url() {
+    let mut c = core(true);
+    c.tick(0.0);
+    let acts = c.drain();
+    let [Action::Connect { url, protocols }] = &acts[..] else {
+        panic!("{acts:?}")
+    };
+    assert!(!url.contains('?') && !url.contains(&c.cfg.conn), "{url}");
+    assert_eq!(
+        protocols,
+        &vec!["partii.v1".to_string(), format!("partii.conn.{}", "c".repeat(20))]
+    );
+    // A reconnect offers the same conn again (that is what resumes the session).
+    c.on_socket_closed(1.0);
+    c.tick(60_000.0);
+    let again: Vec<_> = c
+        .drain()
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Connect { url, protocols } => Some((url, protocols)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(again.len(), 1);
+    assert!(!again[0].0.contains(&c.cfg.conn));
+    assert_eq!(&again[0].1, protocols);
 }
 
 #[test]

@@ -48,6 +48,10 @@ const PC_RECOVER_OPEN_MS: f64 = 4_500.0;
 /// land returns the same seat.
 pub const JOIN_RETRIES: u32 = 2;
 pub const JOIN_RETRY_MS: f64 = 250.0;
+/// The subprotocol the edge answers on `/v1/connect`.
+pub const WS_PROTOCOL: &str = "partii.v1";
+/// The subprotocol that carries the conn: `partii.conn.<conn>`.
+pub const CONN_PROTOCOL_PREFIX: &str = "partii.conn.";
 /// The hello cap for the leave ack (PROTOCOL.md "Leaving"): an edge that
 /// takes it says `leave_ack: true` in its welcome, acks a `leave` with
 /// `left`/`code`, and takes `POST /v1/leave`.
@@ -308,9 +312,12 @@ pub enum Event {
 /// What the driver must do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// Open the session socket to this URL (resume if `conn` was used before).
+    /// Open the session socket to this URL (resume if `conn` was used before),
+    /// offering these subprotocols (`Sec-WebSocket-Protocol`): `partii.v1` and
+    /// `partii.conn.<conn>`. The conn rides there, never in the URL.
     Connect {
         url: String,
+        protocols: Vec<String>,
     },
     /// Send a JSON text frame on the session socket.
     SendText(String),
@@ -615,7 +622,17 @@ impl Core {
         } else {
             base.to_string()
         };
-        format!("{ws}/v1/connect?conn={}", self.cfg.conn)
+        format!("{ws}/v1/connect")
+    }
+
+    /// The subprotocols a connect offers: the edge answers `partii.v1` and reads
+    /// the conn from `partii.conn.<conn>` (docs/PROTOCOL.md "Connecting"). The
+    /// conn is a resume credential, so it stays out of the URL and its logs.
+    pub fn protocols(&self) -> Vec<String> {
+        vec![
+            WS_PROTOCOL.to_string(),
+            format!("{CONN_PROTOCOL_PREFIX}{}", self.cfg.conn),
+        ]
     }
 
     // ── Requests from the game ──
@@ -1045,7 +1062,8 @@ impl Core {
             if now >= retry_at && !self.parked {
                 self.sock = Sock::Connecting { since: now };
                 let url = self.url();
-                self.out.push_back(Action::Connect { url });
+                let protocols = self.protocols();
+                self.out.push_back(Action::Connect { url, protocols });
             }
         }
         let mids: Vec<u16> = self.peers.keys().copied().collect();
