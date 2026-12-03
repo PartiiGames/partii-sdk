@@ -74,6 +74,8 @@ enum Io {
     SockText(u64, String),
     SockBinary(u64, Vec<u8>),
     SockClosed(u64),
+    /// The edge's close frame carried this code (before `SockClosed`).
+    SockCloseCode(u64, u16),
     /// A `POST /v1/leave` ended (true: 2xx).
     LeavePosted(bool),
     PcSignal {
@@ -433,6 +435,7 @@ async fn actor(
                     Io::SockText(e, s) if e == sock_epoch => core.on_text(&s, t),
                     Io::SockBinary(e, b) if e == sock_epoch => core.on_binary(&b, t),
                     Io::SockClosed(e) if e == sock_epoch => { sock_out = None; core.on_socket_closed(t); }
+                    Io::SockCloseCode(e, code) if e == sock_epoch => core.on_socket_close_code(code),
                     Io::LeavePosted(ok) => core.on_leave_posted(ok),
                     Io::PcSignal { mid, path, gen, signal } => core.on_pc_signal(mid, path, gen, signal),
                     Io::PcOpen { mid, path, gen } => core.on_pc_open(mid, path, gen, t),
@@ -856,7 +859,12 @@ async fn socket(
             let sent = match m {
                 Message::Text(t) => io.send(Io::SockText(epoch, t.to_string())).await,
                 Message::Binary(b) => io.send(Io::SockBinary(epoch, b.to_vec())).await,
-                Message::Close(_) => break,
+                Message::Close(f) => {
+                    if let Some(f) = f {
+                        let _ = io.send(Io::SockCloseCode(epoch, u16::from(f.code))).await;
+                    }
+                    break;
+                }
                 _ => Ok(()),
             };
             if sent.is_err() {

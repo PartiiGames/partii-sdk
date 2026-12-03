@@ -9,6 +9,7 @@
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
 - `partii-net`: **the conn leaves the URL.** The session socket now opens `wss://<edge>/v1/connect` and offers the conn as a subprotocol (`Sec-WebSocket-Protocol: partii.v1, partii.conn.<conn>`; on the web, the protocols argument of `new WebSocket`). The conn resumes a session, so it no longer sits in URLs that land in request logs. **Needs an edge that answers `partii.v1`** (partii's PROTOCOL.md "Connecting"): like a browser, the native client refuses a 101 that names no subprotocol. For drivers: `Action::Connect { url, protocols }` and `Core::protocols()`.
 - `partii-net` native: **a relay flood no longer sends seconds late.** An unreliable relay frame that has waited more than 250 ms in the session socket's queue (the game sends faster than its link) is dropped instead of sent; reliable data, acks, pings and pongs always go, in order. The edge would drop most of that backlog over its relay budget anyway, and what it passed arrived too late to matter. `core::relay_frame_droppable` says which frames qualify.
+- `partii-net`: `stats()["socket"]` says why the session socket went down: `silence` (the engine's own check gave up after 2.5 s with nothing heard) vs `closed` (a close the driver saw), with the latest one's time, how long since anything was heard on it, and its close code (`null`: no close frame, a 1006).
 
 ## 0.2.1 (2026-11-25)
 

@@ -482,6 +482,36 @@ fn a_silent_socket_is_pinged_then_replaced() {
 }
 
 #[test]
+fn stats_tell_the_silence_check_from_a_close_the_driver_saw() {
+    let mut c = core(true);
+    online(&mut c, "ws");
+    assert_eq!(c.stats()["socket"], json!({"silence": 0, "closed": 0, "last": null}));
+    // Nothing heard since the welcome at 0: the engine gives up on the socket itself.
+    c.tick(2600.0);
+    let s = &c.stats()["socket"];
+    assert_eq!(s["silence"], 1);
+    assert_eq!(s["closed"], 0);
+    assert_eq!(s["last"]["by"], "silence");
+    assert_eq!(s["last"]["rx_age_ms"], 2600.0);
+    assert_eq!(s["last"]["code"], Value::Null);
+    // Back up; then the edge closes it (code 1011), last heard 400 ms before.
+    c.tick(2700.0);
+    c.drain();
+    c.on_socket_open(2700.0);
+    c.on_text(&json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": []}).to_string(), 2800.0);
+    c.on_socket_close_code(1011);
+    c.on_socket_closed(3200.0);
+    let s = &c.stats()["socket"];
+    assert_eq!(s["silence"], 1);
+    assert_eq!(s["closed"], 1);
+    assert_eq!(s["last"], json!({"by": "closed", "at": 3200.0, "rx_age_ms": 400.0, "code": 1011}));
+    // A connect that never opened is neither.
+    c.tick(10_000.0);
+    c.on_socket_closed(10_100.0);
+    assert_eq!(c.stats()["socket"]["closed"], 1);
+}
+
+#[test]
 fn a_resume_restarts_unopened_paths_at_once() {
     // Offerer side: a failed path waiting out its backoff restarts on resume.
     let mut c = core(false);

@@ -171,6 +171,43 @@ pub struct Config {
 
 pub use partii_protocol::room::{Away, AuthErrorCode, IceServer, Member, Room, AWAY_CAP};
 
+/// Why session sockets went down, for harnesses (`Core::stats()["socket"]`):
+/// `silence` counts the engine's own check (nothing heard for `SOCK_DEAD_MS`,
+/// so it gave up on the socket); `closed` counts closes the driver reported
+/// (the edge, Cloudflare or the network ended it). `last` is the latest:
+/// which, when (engine ms), how long since anything was heard on it, and the
+/// close code if one came (`None`: no close frame, a 1006).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SockDrops {
+    pub silence: u32,
+    pub closed: u32,
+    pub last: Option<SockDrop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SockDrop {
+    pub by: &'static str,
+    pub at: f64,
+    pub rx_age_ms: f64,
+    pub code: Option<u16>,
+}
+
+impl SockDrops {
+    fn note(&mut self, by: &'static str, at: f64, rx_age_ms: f64, code: Option<u16>) {
+        if by == "silence" {
+            self.silence += 1;
+        } else {
+            self.closed += 1;
+        }
+        self.last = Some(SockDrop {
+            by,
+            at,
+            rx_age_ms: rx_age_ms.round(),
+            code,
+        });
+    }
+}
+
 /// What the game sees.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
@@ -444,6 +481,10 @@ pub struct Core {
     join_retry: Vec<(f64, u32)>,
     out: VecDeque<Action>,
     last_rx: f64,
+    /// Why session sockets went down (`stats().socket`): the engine's own silence check vs a close it was told of.
+    sock_drops: SockDrops,
+    /// The close code the driver saw for the socket closing now (`on_socket_close_code`).
+    close_code: Option<u16>,
     last_ping: f64,
     /// This engine's own away hold (an `away` the edge took), until it's back.
     away: Option<Away>,
@@ -516,6 +557,8 @@ impl Core {
             join_retry: Vec::new(),
             out: VecDeque::new(),
             last_rx: 0.0,
+            sock_drops: SockDrops::default(),
+            close_code: None,
             last_ping: 0.0,
             away: None,
             want: None,
@@ -598,7 +641,8 @@ impl Core {
                     "suspect_after_ms": p.link.suspect_after(), "paths": paths}))
             })
             .collect();
-        json!({"online": self.online(), "relay": self.relay, "topology": self.topology.as_str(), "peers": peers})
+        json!({"online": self.online(), "relay": self.relay, "topology": self.topology.as_str(), "peers": peers,
+            "socket": self.sock_drops})
     }
 
     /// Everything the driver should do now.
@@ -1042,7 +1086,8 @@ impl Core {
         if matches!(self.sock, Sock::Up | Sock::Hello) {
             if now - self.last_rx > SOCK_DEAD_MS {
                 // Silent socket: drop it and reconnect (the session resumes).
-                self.on_socket_closed(now);
+                self.sock_drops.note("silence", now, now - self.last_rx, None);
+                self.socket_down(now);
             } else if now - self.last_rx > SOCK_PING_MS && now - self.last_ping > SOCK_PING_MS {
                 self.last_ping = now;
                 self.out.push_back(Action::SendText("ping".into()));
@@ -1052,7 +1097,7 @@ impl Core {
             if now - since > SOCK_CONNECT_TIMEOUT_MS {
                 // Never opened nor failed: count it as closed (backoff and
                 // resume as for any failed connect) and ignore it from now on.
-                self.on_socket_closed(now);
+                self.socket_down(now);
                 if let Sock::Down { abandoned, .. } = &mut self.sock {
                     *abandoned = true;
                 }
@@ -1108,7 +1153,22 @@ impl Core {
         self.text(hello);
     }
 
+    /// The driver saw the session socket's close frame (or close event) carry
+    /// `code`; call before [`Core::on_socket_closed`]. Shown in `stats().socket`.
+    pub fn on_socket_close_code(&mut self, code: u16) {
+        self.close_code = Some(code);
+    }
+
     pub fn on_socket_closed(&mut self, now: f64) {
+        let code = self.close_code.take();
+        if matches!(self.sock, Sock::Up | Sock::Hello) {
+            self.sock_drops.note("closed", now, now - self.last_rx, code);
+        }
+        self.socket_down(now);
+    }
+
+    /// The socket is gone (closed, or dropped by the silence check): back off and reconnect.
+    fn socket_down(&mut self, now: f64) {
         if matches!(self.sock, Sock::Down { abandoned: true, .. }) {
             return;
         }
