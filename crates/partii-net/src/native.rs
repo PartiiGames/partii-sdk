@@ -1187,9 +1187,13 @@ mod tests {
                 }
             }
         }
+        let members: Vec<serde_json::Value> = [1u16, 2]
+            .iter()
+            .map(|m| serde_json::json!({"mid": m, "kind": "game", "name": "", "meta": null, "status": "active"}))
+            .collect();
         let room = serde_json::json!({
             "code": "ABCDE", "game": "g", "host": 1, "you": 2, "joinable": true, "max_members": 8, "meta": null,
-            "members": [1, 2].iter().map(|m| serde_json::json!({"mid": m, "kind": "game", "name": "", "meta": null, "status": "active"})).collect::<Vec<_>>()
+            "members": members
         });
         let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = std_l.local_addr().unwrap();
