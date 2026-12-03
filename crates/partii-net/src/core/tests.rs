@@ -718,7 +718,7 @@ fn hello_says_fresh_only_before_the_first_welcome() {
     c.on_socket_open(0.0);
     let h = texts(&c.drain());
     assert_eq!(h[0]["fresh"], true);
-    assert_eq!(h[0]["caps"], json!(["reset", "net_stats"]), "the away grace is opt-in");
+    assert_eq!(h[0]["caps"], json!(["reset", "net_stats", "relay_multi"]), "the away grace is opt-in");
     c.on_text(
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#,
         1.0,
@@ -781,7 +781,7 @@ fn hello_opts_in_to_away_only_when_asked() {
     c.cfg.away = true;
     c.tick(0.0);
     c.on_socket_open(0.0);
-    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "away", "net_stats"]));
+    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "away", "net_stats", "relay_multi"]));
     // The web engine's JSON config may leave every optional field out; away is off then.
     let cfg: Config = serde_json::from_str(r#"{"edge":"https://e","key":"pk"}"#).unwrap();
     assert!(!cfg.away && !cfg.no_webrtc && cfg.conn.is_empty());
@@ -2036,7 +2036,7 @@ fn net_stats_only_when_the_edge_asks_and_only_from_one_end() {
     c.cfg.no_net_stats = true;
     c.tick(0.0);
     c.on_socket_open(0.0);
-    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset"]));
+    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "relay_multi"]));
     c.on_text(
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[],"net_stats_ms":30000}"#,
         0.0,
@@ -2340,4 +2340,287 @@ fn relay_frames_split_on_count_size_and_class_keeping_order() {
     );
     assert_eq!(unpack(&frames[1]), vec![mixed[1].clone(), mixed[3].clone()]);
     assert!(frames.iter().all(|f| f[1..3] == [0, 9]));
+}
+
+// ── RELAY_MULTI: one upload for an unreliable frame several ws members get alike ──
+
+/// The host (member 1) of a room with members 2..=n, everyone on the ws
+/// relay, on an edge whose welcome says (or doesn't) `relay_multi`; the
+/// first flush and its pings out of the way.
+fn multi_host(n: u16, multi: bool) -> Core {
+    let mut c = core(true);
+    c.tick(0.0);
+    c.on_socket_open(0.0);
+    let mut w = json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": []});
+    if multi {
+        w["relay_multi"] = json!(true);
+    }
+    c.on_text(&w.to_string(), 0.0);
+    c.drain();
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    c.drain();
+    let mids: Vec<u16> = (1..=n).collect();
+    c.on_text(
+        &json!({"t": "ok", "id": id, "room": room(1, &mids)}).to_string(),
+        0.0,
+    );
+    c.flush(1.0);
+    c.drain();
+    c
+}
+
+/// A RELAY_MULTI's inner kind, members and payload.
+fn multi_parts(f: &[u8]) -> (u8, Vec<u16>, Vec<u8>) {
+    assert_eq!(f[0], RELAY_MULTI);
+    let n = f[2] as usize;
+    let mids = (0..n)
+        .map(|i| u16::from_be_bytes([f[3 + 2 * i], f[4 + 2 * i]]))
+        .collect();
+    (f[1], mids, f[3 + 2 * n..].to_vec())
+}
+
+/// What the edge sends `to` for one client frame: a RELAY_MULTI's plain
+/// frame for each member it lists, a plain frame to `to` as it is; frames
+/// for other members are left out. From member 1.
+fn edge_delivers(frames: &[Vec<u8>], to: u16) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for f in frames {
+        if f[0] == RELAY_MULTI {
+            let (kind, mids, payload) = multi_parts(f);
+            if mids.contains(&to) {
+                let mut d = vec![kind, 0, 1];
+                d.extend_from_slice(&payload);
+                out.push(d);
+            }
+        } else if u16::from_be_bytes([f[1], f[2]]) == to {
+            let mut d = f.clone();
+            d[1..3].copy_from_slice(&1u16.to_be_bytes());
+            out.push(d);
+        }
+    }
+    out
+}
+
+#[test]
+fn hello_asks_for_relay_multi_and_only_its_welcome_turns_it_on() {
+    let mut c = core(true);
+    c.tick(0.0);
+    c.on_socket_open(0.0);
+    let caps = texts(&c.drain())[0]["caps"].clone();
+    assert!(caps.as_array().unwrap().contains(&json!(RELAY_MULTI_CAP)));
+    assert!(!multi_host(3, false).relay_multi);
+    assert!(multi_host(3, true).relay_multi);
+}
+
+#[test]
+fn an_unreliable_send_to_several_ws_members_goes_up_once() {
+    let mut c = multi_host(5, true);
+    c.send(BROADCAST, false, b"state", 2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let (kind, mids, payload) = multi_parts(&frames[0]);
+    assert_eq!(kind, RELAY_FRAME);
+    assert_eq!(mids, vec![2, 3, 4, 5]);
+    // Exactly the datagram each member's RELAY_FRAME would have carried.
+    assert_eq!(payload, [&[crate::link::UNREL][..], b"state"].concat());
+}
+
+#[test]
+fn a_ticks_unreliable_flush_to_several_members_is_one_multi_bundle() {
+    let mut c = multi_host(4, true);
+    for i in 0..3u8 {
+        c.queue(BROADCAST, false, &[b't', i]);
+    }
+    c.flush(2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let (kind, mids, _) = multi_parts(&frames[0]);
+    assert_eq!(kind, RELAY_BUNDLE);
+    assert_eq!(mids, vec![2, 3, 4]);
+    // What member 3 gets from the edge is what it got from the bundle before.
+    let mut old = multi_host(4, false);
+    for i in 0..3u8 {
+        old.queue(BROADCAST, false, &[b't', i]);
+    }
+    old.flush(2.0);
+    let before = binaries(old.drain());
+    assert_eq!(before.len(), 3);
+    assert_eq!(edge_delivers(&frames, 3), edge_delivers(&before, 3));
+    let mut b = relay_pair(2);
+    let got = deliver(&mut b, &edge_delivers(&frames, 2), 3.0);
+    assert_eq!(
+        got,
+        (0..3u8).map(|i| (false, vec![b't', i])).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn every_member_gets_from_the_edge_what_per_member_frames_gave_it() {
+    let run = |multi: bool| {
+        let mut c = multi_host(5, multi);
+        c.queue(BROADCAST, false, b"all");
+        c.queue(3, false, b"just 3");
+        c.queue(4, true, b"rel 4");
+        c.flush(2.0);
+        c.send(BROADCAST, false, b"again", 3.0);
+        binaries(c.drain())
+    };
+    let (with, without) = (run(true), run(false));
+    assert!(with.iter().any(|f| f[0] == RELAY_MULTI), "{with:?}");
+    assert!(without.iter().all(|f| f[0] != RELAY_MULTI));
+    assert!(with.len() < without.len());
+    for m in 2..=5 {
+        assert_eq!(edge_delivers(&with, m), edge_delivers(&without, m), "member {m}");
+    }
+}
+
+#[test]
+fn reliable_stays_per_member_frames() {
+    let mut c = multi_host(4, true);
+    c.send(BROADCAST, true, b"important", 2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert!(frames.iter().all(|f| f[0] == RELAY_FRAME));
+    let to: Vec<u16> = frames
+        .iter()
+        .map(|f| u16::from_be_bytes([f[1], f[2]]))
+        .collect();
+    assert_eq!(to, vec![2, 3, 4]);
+}
+
+#[test]
+fn a_single_member_gets_a_plain_frame() {
+    let mut c = multi_host(4, true);
+    c.send(3, false, b"just you", 2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(
+        frames,
+        vec![[&[RELAY_FRAME, 0, 3, crate::link::UNREL][..], b"just you"].concat()]
+    );
+    // A broadcast in a room of two: one other member, a plain frame.
+    let mut c = multi_host(2, true);
+    c.send(BROADCAST, false, b"x", 2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0][..3], [RELAY_FRAME, 0, 2]);
+}
+
+#[test]
+fn an_old_edge_gets_per_member_frames_as_before() {
+    // Its welcome never says relay_multi: an unknown frame kind there is dropped silently.
+    let mut c = multi_host(5, false);
+    c.send(BROADCAST, false, b"state", 2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(frames.len(), 4, "{frames:?}");
+    for (f, m) in frames.iter().zip(2u16..) {
+        assert_eq!(
+            *f,
+            [&[RELAY_FRAME][..], &m.to_be_bytes(), &[crate::link::UNREL], b"state"].concat()
+        );
+    }
+}
+
+#[test]
+fn a_member_with_its_own_unreliable_frame_keeps_it_and_the_rest_share() {
+    let mut c = multi_host(4, true);
+    c.queue(3, false, b"yours");
+    c.queue(BROADCAST, false, b"state");
+    c.queue(4, true, b"rel");
+    c.flush(2.0);
+    let frames = binaries(c.drain());
+    let multis: Vec<_> = frames.iter().filter(|f| f[0] == RELAY_MULTI).collect();
+    assert_eq!(multis.len(), 1, "{frames:?}");
+    // 2 and 4 get "state" alike (4's reliable message is its other class); 3's bundle is its own.
+    assert_eq!(multi_parts(multis[0]).1, vec![2, 4]);
+    let own: Vec<u16> = frames
+        .iter()
+        .filter(|f| f[0] != RELAY_MULTI)
+        .map(|f| u16::from_be_bytes([f[1], f[2]]))
+        .collect();
+    assert_eq!(own, vec![3, 4]);
+}
+
+#[test]
+fn webrtc_members_get_it_on_their_path_and_are_not_in_the_multi() {
+    let mut c = multi_host(4, true);
+    // Member 3 plays over a direct WebRTC path, its ws path closed.
+    {
+        let link = &mut c.peers.get_mut(&3).unwrap().link;
+        link.restrict(&[PathId::Direct], 2.0);
+        link.set_open(PathId::Direct, true, 2.0);
+        let mut pong = vec![0x11];
+        pong.extend_from_slice(&1u32.to_le_bytes());
+        pong.extend_from_slice(&1.5f64.to_le_bytes());
+        link.on_datagram(PathId::Direct, &pong, 2.0);
+        assert_eq!(link.current(), PathId::Direct);
+    }
+    c.flush(2.0);
+    c.drain();
+    c.send(BROADCAST, false, b"state", 3.0);
+    let acts = c.drain();
+    let pc: Vec<_> = acts
+        .iter()
+        .filter_map(|a| match a {
+            Action::PcSend { mid, path, bytes } => Some((*mid, *path, bytes.clone())),
+            _ => None,
+        })
+        .collect();
+    let frames = binaries(acts);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(multi_parts(&frames[0]).1, vec![2, 4]);
+    assert!(pc.iter().any(|(m, p, b)| *m == 3 && *p == PathId::Direct && b.ends_with(b"state")), "{pc:?}");
+}
+
+#[test]
+fn multi_frames_list_at_most_relay_multi_max_members() {
+    let ws: Vec<(u16, Vec<Vec<u8>>)> = (2..=40u16)
+        .map(|m| (m, vec![[&[crate::link::UNREL][..], b"s"].concat()]))
+        .collect();
+    let frames = relay_multi_frames(ws);
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    let (_, a, _) = multi_parts(&frames[0]);
+    let (_, b, _) = multi_parts(&frames[1]);
+    assert_eq!(a.len(), RELAY_MULTI_MAX);
+    assert_eq!(a.into_iter().chain(b).collect::<Vec<_>>(), (2..=40).collect::<Vec<u16>>());
+    // A last list of one is that member's plain frame.
+    let ws: Vec<(u16, Vec<Vec<u8>>)> = (2..=(RELAY_MULTI_MAX as u16 + 2))
+        .map(|m| (m, vec![[&[crate::link::UNREL][..], b"s"].concat()]))
+        .collect();
+    let frames = relay_multi_frames(ws);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1][..3], [RELAY_FRAME, 0, RELAY_MULTI_MAX as u8 + 2]);
+}
+
+#[test]
+fn pings_and_mixed_frames_are_never_shared() {
+    use crate::link::{ACK, PING};
+    let unrel = [&[crate::link::UNREL][..], b"s"].concat();
+    let ping = vec![PING, 1, 0, 0, 0];
+    let ack = vec![ACK, 1, 0, 0, 0];
+    let ws = vec![
+        (2u16, vec![ping.clone(), unrel.clone()]),
+        (3u16, vec![ping.clone(), unrel.clone()]),
+        (4u16, vec![ack.clone()]),
+        (5u16, vec![ack.clone()]),
+    ];
+    let frames = relay_multi_frames(ws);
+    assert!(frames.iter().all(|f| f[0] != RELAY_MULTI), "{frames:?}");
+    assert_eq!(frames.len(), 4);
+}
+
+#[test]
+fn different_payloads_in_one_flush_each_get_their_own_multi() {
+    let mut c = multi_host(5, true);
+    c.queue(2, false, b"left");
+    c.queue(3, false, b"left");
+    c.queue(4, false, b"right");
+    c.queue(5, false, b"right");
+    c.flush(2.0);
+    let frames = binaries(c.drain());
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    let parts: Vec<_> = frames.iter().map(|f| multi_parts(f)).collect();
+    assert_eq!(parts[0].1, vec![2, 3]);
+    assert!(parts[0].2.ends_with(b"left"));
+    assert_eq!(parts[1].1, vec![4, 5]);
+    assert!(parts[1].2.ends_with(b"right"));
 }

@@ -12,6 +12,18 @@ pub const RELAY_FRAME: u8 = 0x01;
 /// Several datagrams to one member in one relay frame: `[0x02][to][n]{[len u16 LE][bytes]}`.
 /// Every relayed frame is an edge request, so a flush goes out as one.
 pub const RELAY_BUNDLE: u8 = 0x02;
+/// One upload of the same bytes to several members:
+/// `[0x03][kind u8][count u8][to u16 BE × count][payload]`, `kind` being
+/// `RELAY_FRAME` or `RELAY_BUNDLE`. Client to edge only: each listed member
+/// gets `[kind][from][payload]`, what a plain frame to it delivers. For
+/// unreliable traffic only, and only to an edge whose `welcome` said
+/// `relay_multi: true` (an older edge drops it silently).
+pub const RELAY_MULTI: u8 = 0x03;
+/// The `hello` cap that asks the edge whether it takes `RELAY_MULTI`.
+pub const RELAY_MULTI_CAP: &str = "relay_multi";
+/// Most members one `RELAY_MULTI` lists (the edge reads no more: its
+/// `MAX_MEMBERS`, the largest room).
+pub const RELAY_MULTI_MAX: usize = 32;
 /// Send to every other member.
 pub const BROADCAST: u16 = 0xffff;
 

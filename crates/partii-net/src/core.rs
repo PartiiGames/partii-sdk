@@ -3,11 +3,11 @@
 //! I/O. Drivers (native: tokio + tungstenite + webrtc-rs; web: web-sys)
 //! feed it what happened and carry out the `Action`s it returns.
 
-use crate::link::{Link, LinkEvent, PathId, ACK, REL};
+use crate::link::{Link, LinkEvent, PathId, ACK, REL, UNREL};
 use crate::netstats::{self, CandType, LinkStats, NET_STATS_CAP};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// How often the driver should call `tick` (ms).
 pub const TICK_MS: f64 = 10.0;
@@ -40,7 +40,9 @@ const PC_RECOVER_OPEN_MS: f64 = 4_500.0;
 /// land returns the same seat.
 pub const JOIN_RETRIES: u32 = 2;
 pub const JOIN_RETRY_MS: f64 = 250.0;
-pub use partii_protocol::room::{BROADCAST, RELAY_BUNDLE, RELAY_FRAME};
+pub use partii_protocol::room::{
+    BROADCAST, RELAY_BUNDLE, RELAY_FRAME, RELAY_MULTI, RELAY_MULTI_CAP, RELAY_MULTI_MAX,
+};
 /// The largest relay frame payload the edge forwards (the bytes after
 /// `[kind][to u16]`); bigger frames are dropped. The edge's
 /// `MAX_RELAY_BYTES` (platform/edge/src/protocol.ts).
@@ -423,6 +425,8 @@ pub struct Core {
     net_at: f64,
     /// Entries of links that ended since the last report.
     net_ended: Vec<Value>,
+    /// The edge takes `RELAY_MULTI` (its last welcome said `relay_multi: true`).
+    relay_multi: bool,
 }
 
 impl Core {
@@ -457,6 +461,7 @@ impl Core {
             net_every: None,
             net_at: 0.0,
             net_ended: Vec::new(),
+            relay_multi: false,
         }
     }
 
@@ -787,9 +792,7 @@ impl Core {
 
     pub fn flush(&mut self, now: f64) {
         let mids: Vec<u16> = self.peers.keys().copied().collect();
-        for mid in mids {
-            self.flush_link(mid, now);
-        }
+        self.flush_links(&mids, now);
     }
 
     /// Send to one member (or `BROADCAST`) now. Each call flushes, so its
@@ -797,12 +800,21 @@ impl Core {
     /// `queue` them and `flush` once.
     pub fn send(&mut self, to: u16, reliable: bool, bytes: &[u8], now: f64) {
         let targets = self.targets(to);
-        for mid in targets {
+        if !self.multi_flush(targets.len()) {
+            for mid in targets {
+                if let Some(p) = self.peers.get_mut(&mid) {
+                    p.link.send(reliable, bytes);
+                }
+                self.flush_link(mid, now);
+            }
+            return;
+        }
+        for &mid in &targets {
             if let Some(p) = self.peers.get_mut(&mid) {
                 p.link.send(reliable, bytes);
             }
-            self.flush_link(mid, now);
         }
+        self.flush_links(&targets, now);
     }
 
     // ── Driver input ──
@@ -872,6 +884,9 @@ impl Core {
         if !self.cfg.no_net_stats {
             caps.push(NET_STATS_CAP);
         }
+        // One upload for an unreliable message several members get over the
+        // ws relay (`RELAY_MULTI`), once the welcome says the edge takes it.
+        caps.push(RELAY_MULTI_CAP);
         let mut hello = json!({"t": "hello", "v": 1, "key": self.cfg.key, "client": self.cfg.client, "caps": caps, "fresh": !self.ever_up});
         if let Some(t) = &self.cfg.player_token {
             hello["player_token"] = json!(t);
@@ -1245,6 +1260,9 @@ impl Core {
             .filter(|ms| *ms > 0.0)
             .map(|ms| ms.clamp(netstats::NET_STATS_MIN_MS, netstats::NET_STATS_MAX_MS));
         self.net_at = now;
+        // An edge from before RELAY_MULTI never says it, and drops one
+        // silently: then every flush stays per-member frames.
+        self.relay_multi = m["relay_multi"].as_bool().unwrap_or(false);
         let resumed = m["resumed"].as_bool().unwrap_or(false);
         if resumed {
             if let Ok(room) = serde_json::from_value::<Room>(m["room"].clone()) {
@@ -1812,9 +1830,55 @@ impl Core {
 
     /// Route the link's due datagrams onto their paths and surface its events.
     fn flush_link(&mut self, mid: u16, now: f64) {
-        let Some(p) = self.peers.get_mut(&mid) else {
+        let Some((ws, events)) = self.poll_link(mid, now) else {
             return;
         };
+        if matches!(self.sock, Sock::Up) && !ws.is_empty() {
+            for f in relay_frames(mid, ws) {
+                self.out.push_back(Action::SendBinary(f));
+            }
+        }
+        self.link_events(mid, events);
+    }
+
+    /// Whether a flush to `n` members frames their ws relay traffic together
+    /// (`flush_links`): only when the edge takes `RELAY_MULTI` and there are
+    /// at least two. Otherwise each link flushes on its own, as always.
+    fn multi_flush(&self, n: usize) -> bool {
+        self.relay_multi && n >= 2 && matches!(self.sock, Sock::Up)
+    }
+
+    /// `flush_link` for several members at once. Where the edge takes
+    /// `RELAY_MULTI`, their ws relay frames are built together
+    /// (`relay_multi_frames`), so an unreliable frame several of them get
+    /// alike goes up once; otherwise each link flushes on its own.
+    fn flush_links(&mut self, mids: &[u16], now: f64) {
+        if !self.multi_flush(mids.len()) {
+            for &mid in mids {
+                self.flush_link(mid, now);
+            }
+            return;
+        }
+        let mut ws_out: Vec<(u16, Vec<Vec<u8>>)> = Vec::with_capacity(mids.len());
+        let mut link_events: Vec<(u16, Vec<LinkEvent>)> = Vec::with_capacity(mids.len());
+        for &mid in mids {
+            if let Some((ws, events)) = self.poll_link(mid, now) {
+                ws_out.push((mid, ws));
+                link_events.push((mid, events));
+            }
+        }
+        for f in relay_multi_frames(ws_out) {
+            self.out.push_back(Action::SendBinary(f));
+        }
+        for (mid, events) in link_events {
+            self.link_events(mid, events);
+        }
+    }
+
+    /// One link's due datagrams: those for WebRTC paths are queued here, the
+    /// ws relay's are returned, with the link's events.
+    fn poll_link(&mut self, mid: u16, now: f64) -> Option<(Vec<Vec<u8>>, Vec<LinkEvent>)> {
+        let p = self.peers.get_mut(&mid)?;
         let datagrams = p.link.poll(now);
         let mut events = Vec::new();
         while let Some(e) = p.link.next_event() {
@@ -1850,11 +1914,11 @@ impl Core {
                 }),
             }
         }
-        if matches!(self.sock, Sock::Up) && !ws.is_empty() {
-            for f in relay_frames(mid, ws) {
-                self.out.push_back(Action::SendBinary(f));
-            }
-        }
+        Some((ws, events))
+    }
+
+    /// Surface one link's events.
+    fn link_events(&mut self, mid: u16, events: Vec<LinkEvent>) {
         for e in events {
             match e {
                 LinkEvent::Message { reliable, bytes } => self.emit(Event::Message {
@@ -1895,6 +1959,14 @@ impl Core {
 /// before. A single datagram too big for the relay goes out alone as before
 /// (the edge drops it; the ARQ fragments reliable data well below that).
 fn relay_frames(mid: u16, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    relay_chunks(datagrams)
+        .iter()
+        .map(|chunk| relay_frame(mid, chunk))
+        .collect()
+}
+
+/// `relay_frames`' split, before framing: the datagrams of each frame.
+fn relay_chunks(datagrams: Vec<Vec<u8>>) -> Vec<Vec<Vec<u8>>> {
     let arq = |d: &[u8]| matches!(d.first(), Some(&REL) | Some(&ACK));
     let mut classes: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
     let mut first: Option<usize> = None;
@@ -1907,7 +1979,7 @@ fn relay_frames(mid: u16, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         Some(1) => [1, 0],
         _ => [0, 1],
     };
-    let mut frames = Vec::new();
+    let mut frames: Vec<Vec<Vec<u8>>> = Vec::new();
     for c in order {
         let mut chunk: Vec<Vec<u8>> = Vec::new();
         // The bundle payload so far: its count byte plus each [len][bytes].
@@ -1917,18 +1989,102 @@ fn relay_frames(mid: u16, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             if !chunk.is_empty()
                 && (chunk.len() >= MAX_BUNDLE_COUNT || size + add > MAX_RELAY_PAYLOAD)
             {
-                frames.push(relay_frame(mid, &chunk));
-                chunk.clear();
+                frames.push(std::mem::take(&mut chunk));
                 size = 1;
             }
             size += add;
             chunk.push(d);
         }
         if !chunk.is_empty() {
-            frames.push(relay_frame(mid, &chunk));
+            frames.push(chunk);
         }
     }
     frames
+}
+
+/// The ws relay frames of one flush to several members, on an edge that
+/// takes `RELAY_MULTI`. Each member's datagrams split as `relay_frames`
+/// does. A member's first frame of its unreliable class, when every
+/// datagram in it is an unreliable message (`UNREL`: no pings, pongs,
+/// reliable data or acks), is shared: when two or more members would get
+/// it byte for byte alike, it goes up once, as a `RELAY_MULTI` listing them
+/// (at most `RELAY_MULTI_MAX` a frame), where the first of them had it, and
+/// the edge hands each the plain frame it would have got. Only the first of
+/// the class, so no member's unreliable frames change order; the ARQ class
+/// is independent of it, as in `relay_frames`. Everything else stays the
+/// member's own frame, in its order.
+fn relay_multi_frames(ws_out: Vec<(u16, Vec<Vec<u8>>)>) -> Vec<Vec<u8>> {
+    let arq = |d: &[u8]| matches!(d.first(), Some(&REL) | Some(&ACK));
+    // Each member's frames as (kind, payload, shareable).
+    let mut per: Vec<(u16, Vec<(u8, Vec<u8>, bool)>)> = Vec::with_capacity(ws_out.len());
+    for (mid, ws) in ws_out {
+        let mut first_unrel = true;
+        let frames = relay_chunks(ws)
+            .into_iter()
+            .map(|chunk| {
+                let class_unrel = !chunk.first().is_some_and(|d| arq(d));
+                let share = class_unrel
+                    && first_unrel
+                    && chunk.iter().all(|d| d.first() == Some(&UNREL));
+                if class_unrel {
+                    first_unrel = false;
+                }
+                let mut f = relay_frame(mid, &chunk);
+                let kind = f[0];
+                f.drain(..3);
+                (kind, f, share)
+            })
+            .collect();
+        per.push((mid, frames));
+    }
+    // The members each shareable frame goes to.
+    // (members, sent yet)
+    let mut groups: HashMap<(u8, &[u8]), (Vec<u16>, bool)> = HashMap::new();
+    for (mid, frames) in &per {
+        for (kind, payload, share) in frames {
+            if *share {
+                groups.entry((*kind, payload.as_slice())).or_default().0.push(*mid);
+            }
+        }
+    }
+    let plain = |kind: u8, to: u16, payload: &[u8]| {
+        let mut f = Vec::with_capacity(3 + payload.len());
+        f.push(kind);
+        f.extend_from_slice(&to.to_be_bytes());
+        f.extend_from_slice(payload);
+        f
+    };
+    let mut out = Vec::new();
+    for (mid, frames) in &per {
+        for (kind, payload, share) in frames {
+            let key = (*kind, payload.as_slice());
+            let Some((mids, sent)) = groups.get_mut(&key).filter(|g| *share && g.0.len() >= 2)
+            else {
+                out.push(plain(*kind, *mid, payload));
+                continue;
+            };
+            // Sent with the first member that had it.
+            if std::mem::replace(sent, true) {
+                continue;
+            }
+            for list in mids.chunks(RELAY_MULTI_MAX) {
+                if let [one] = list {
+                    out.push(plain(*kind, *one, payload));
+                    continue;
+                }
+                let mut f = Vec::with_capacity(3 + 2 * list.len() + payload.len());
+                f.push(RELAY_MULTI);
+                f.push(*kind);
+                f.push(list.len() as u8);
+                for m in list {
+                    f.extend_from_slice(&m.to_be_bytes());
+                }
+                f.extend_from_slice(payload);
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 /// One relay frame to `mid`: `RELAY_FRAME` for one datagram, else a
