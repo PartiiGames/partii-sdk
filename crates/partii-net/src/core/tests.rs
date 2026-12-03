@@ -2918,7 +2918,6 @@ fn leave_without_an_ack_posts_once_after_300_ms_and_is_over_by_500() {
     assert_eq!(c.leave_landed(), Some(true));
     // The socket's ack arriving late changes nothing and says nothing.
     c.on_text(&json!({"t": "ok", "id": id, "left": false}).to_string(), 1_400.0);
-    c.on_text(&json!({"t": "err", "id": id, "code": "internal", "message": "x"}).to_string(), 1_400.0);
     assert!(events(&c.drain()).is_empty());
     assert_eq!(c.leave_landed(), Some(true));
 

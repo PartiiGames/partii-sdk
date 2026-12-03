@@ -691,7 +691,13 @@ impl Engine {
     /// `true` when the edge is known to have it.
     pub fn leave_wait(&self) -> impl std::future::Future<Output = bool> {
         let p = self.leave_promise();
-        async move { JsFuture::from(p).await.ok().and_then(|v| v.as_bool()).unwrap_or(false) }
+        async move {
+            JsFuture::from(p)
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        }
     }
     /// `leave_wait` as a Promise of a boolean (for `WebEngine::leave`).
     fn leave_promise(&self) -> js_sys::Promise {

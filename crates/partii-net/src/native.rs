@@ -257,7 +257,9 @@ impl Engine {
             let r = tokio::time::timeout(deadline, rx.recv()).await;
             let _ = done_tx.send(matches!(r, Ok(Ok(true))));
         });
-        done_rx.recv_timeout(deadline + Duration::from_millis(50)).unwrap_or(false)
+        done_rx
+            .recv_timeout(deadline + Duration::from_millis(50))
+            .unwrap_or(false)
     }
     /// Host only: change the room, e.g. `{"joinable": false}` or `{"away_grace_ms": 60000}`.
     pub fn update(&self, patch: Value) {
@@ -454,7 +456,11 @@ async fn actor(
                 }
                 // Up to LEAVE_MAX_MS for a leave the edge acks (or the POST);
                 // an older edge's goodbye needs only the socket writer's moment.
-                let wait = if core.leaving() { LEAVE_MAX_MS as u64 + 50 } else { 150 };
+                let wait = if core.leaving() {
+                    LEAVE_MAX_MS as u64 + 50
+                } else {
+                    150
+                };
                 quitting = Some(Instant::now() + Duration::from_millis(wait));
             }
         }
@@ -560,7 +566,12 @@ async fn actor(
             }
             // Let the socket writer send the goodbye (and an ack-less edge's leave).
             if !core.leaving() && Instant::now() < until {
-                tokio::time::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(150))).await;
+                tokio::time::sleep(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(150)),
+                )
+                .await;
             }
             break;
         }
@@ -604,7 +615,8 @@ async fn post_leave_inner(url: &str, body: &str) -> bool {
     let _ = tcp.set_nodelay(true);
     let mut head = [0u8; 16];
     let n = if tls {
-        let Ok(name) = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()) else {
+        let Ok(name) = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
+        else {
             return false;
         };
         let conn = tokio_rustls::TlsConnector::from(crate::turn_tls::tls_config());
@@ -640,7 +652,11 @@ async fn read_head<S: tokio::io::AsyncRead + Unpin>(s: &mut S, buf: &mut [u8]) -
 }
 
 /// A non-send command met while draining sends; false = shut down.
-fn apply_other(core: &mut Core, c: Cmd, leave_waiters: &mut Vec<async_channel::Sender<bool>>) -> bool {
+fn apply_other(
+    core: &mut Core,
+    c: Cmd,
+    leave_waiters: &mut Vec<async_channel::Sender<bool>>,
+) -> bool {
     match c {
         Cmd::Create {
             game,
