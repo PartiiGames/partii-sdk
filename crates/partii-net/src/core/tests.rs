@@ -2422,3 +2422,65 @@ fn a_socket_that_opens_before_the_timeout_is_kept() {
     );
     assert!(c.online());
 }
+
+// ── A held create/join has exactly one outcome ──
+
+fn outcomes(evs: &[Event], id: u32) -> (usize, usize) {
+    let failed = evs.iter().filter(|e| matches!(e, Event::Failed { req, .. } if *req == id)).count();
+    let joined = evs.iter().filter(|e| matches!(e, Event::Joined { req, .. } if *req == id)).count();
+    (failed, joined)
+}
+
+/// A join made while Partii is unreachable; connects keep hanging (and are
+/// given up per `SOCK_CONNECT_TIMEOUT_MS`) until the socket comes up at `up`.
+fn held_join_until(up: f64) -> (Core, u32, Vec<Event>, Vec<Value>) {
+    let mut c = core(true);
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    let mut evs = events(&c.drain());
+    let mut sent = Vec::new();
+    let mut t = 0.0;
+    while t < up {
+        c.tick(t);
+        evs.extend(events(&c.drain()));
+        t += 10.0;
+    }
+    // Whatever attempt is current opens now.
+    if !matches!(c.sock, Sock::Connecting { .. }) {
+        c.sock = Sock::Connecting { since: up };
+    }
+    c.on_socket_open(up);
+    c.on_text(r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#, up);
+    let acts = c.drain();
+    evs.extend(events(&acts));
+    sent.extend(texts(&acts));
+    (c, id, evs, sent)
+}
+
+#[test]
+fn a_held_join_whose_socket_comes_up_in_time_succeeds_once() {
+    let (mut c, id, mut evs, sent) = held_join_until(9_000.0);
+    assert_eq!(sent.iter().filter(|t| t["t"] == "join" && t["id"] == id).count(), 1);
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(2, &[1, 2])}).to_string(), 9_100.0);
+    evs.extend(events(&c.drain()));
+    // Past the offline deadline: nothing more for it.
+    for t in [11_000.0, 20_000.0] {
+        c.tick(t);
+        evs.extend(events(&c.drain()));
+    }
+    assert_eq!(outcomes(&evs, id), (0, 1), "one success, no failure");
+}
+
+#[test]
+fn a_held_join_whose_socket_comes_up_late_fails_once_and_is_not_sent() {
+    let (mut c, id, mut evs, sent) = held_join_until(11_000.0);
+    assert_eq!(outcomes(&evs, id), (1, 0), "failed once at the deadline");
+    assert!(sent.iter().all(|t| t["t"] != "join"), "not sent after failing");
+    // It was never sent, so no reply can come; a later drop and the
+    // backoff after it fail nothing again.
+    c.on_socket_closed(12_000.0);
+    evs.extend(events(&c.drain()));
+    c.tick(30_000.0);
+    evs.extend(events(&c.drain()));
+    assert_eq!(outcomes(&evs, id), (1, 0), "no late success, no second failure");
+    assert!(c.room().is_none());
+}

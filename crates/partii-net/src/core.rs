@@ -597,7 +597,9 @@ impl Core {
         for (id, v, since) in std::mem::take(&mut self.queued) {
             let since = since.unwrap_or(now);
             if now - since > OFFLINE_QUEUE_MS {
+                // Its one outcome: never sent, so no reply can follow.
                 self.reqs.remove(&id);
+                self.joins.remove(&id);
                 self.emit(Event::Failed {
                     req: id,
                     code: "offline".into(),
