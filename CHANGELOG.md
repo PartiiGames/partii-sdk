@@ -7,6 +7,7 @@
   - A socket that resumes while the edge still holds the room this engine left leaves it again instead of taking it back.
   - Native: **pings and requests no longer queue behind relay bytes.** The session socket keeps text frames (pings, requests, the leave) in their own queue, written before the next relay frame. A host flooding the relay faster than its link used to hold its pings seconds behind the flood, miss the edge's pong, and drop the socket as silent every few seconds.
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
+- `partii-net`: `stats()["socket"]` says why the session socket went down: `silence` (the engine's own check gave up after 2.5 s with nothing heard) vs `closed` (a close the driver saw), with the latest one's time, how long since anything was heard on it, and its close code (`null`: no close frame, a 1006).
 
 ## 0.2.1 (2026-11-25)
 

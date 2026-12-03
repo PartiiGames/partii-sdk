@@ -211,9 +211,10 @@ fn connect(sh: &Shared, url: String) {
     }
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut()>::new(move || {
+        let f = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |e: web_sys::CloseEvent| {
             if live(&s) {
                 s.borrow_mut().ws = None;
+                s.borrow_mut().core.on_socket_close_code(e.code());
                 s.borrow_mut().core.on_socket_closed(now());
                 perform(&s);
             }
