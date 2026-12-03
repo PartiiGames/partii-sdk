@@ -2067,6 +2067,15 @@ fn relay_multi_frames(ws_out: Vec<(u16, Vec<Vec<u8>>)>) -> Vec<Vec<u8>> {
             if std::mem::replace(sent, true) {
                 continue;
             }
+            // A hard check, whatever chose it: a RELAY_MULTI carries
+            // unreliable messages only, never reliable data, an ack, a
+            // ping or a pong. Anything else goes as per-member frames.
+            if !multi_payload_unreliable(*kind, payload) {
+                for m in mids.iter() {
+                    out.push(plain(*kind, *m, payload));
+                }
+                continue;
+            }
             for list in mids.chunks(RELAY_MULTI_MAX) {
                 if let [one] = list {
                     out.push(plain(*kind, *one, payload));
@@ -2085,6 +2094,37 @@ fn relay_multi_frames(ws_out: Vec<(u16, Vec<Vec<u8>>)>) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// Whether a relay payload of `kind` holds unreliable messages (`UNREL`)
+/// only: a `RELAY_FRAME`'s one datagram, or every datagram of a
+/// `RELAY_BUNDLE` (`[n]{[len u16 LE][bytes]}`, read in full; a malformed one
+/// is not). The last check before anything goes up as a `RELAY_MULTI`.
+fn multi_payload_unreliable(kind: u8, payload: &[u8]) -> bool {
+    match kind {
+        RELAY_FRAME => payload.first() == Some(&UNREL),
+        RELAY_BUNDLE => {
+            let Some((&n, mut rest)) = payload.split_first() else {
+                return false;
+            };
+            if n == 0 {
+                return false;
+            }
+            for _ in 0..n {
+                if rest.len() < 2 {
+                    return false;
+                }
+                let len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                rest = &rest[2..];
+                if rest.len() < len || rest.first() != Some(&UNREL) {
+                    return false;
+                }
+                rest = &rest[len..];
+            }
+            rest.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// One relay frame to `mid`: `RELAY_FRAME` for one datagram, else a

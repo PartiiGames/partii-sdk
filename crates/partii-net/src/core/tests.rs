@@ -2624,3 +2624,82 @@ fn different_payloads_in_one_flush_each_get_their_own_multi() {
     assert_eq!(parts[1].1, vec![4, 5]);
     assert!(parts[1].2.ends_with(b"right"));
 }
+
+#[test]
+fn a_flush_mixing_reliable_and_unreliable_shares_only_the_unreliable() {
+    use crate::link::{ACK, REL};
+    let mut c = multi_host(4, true);
+    c.queue(BROADCAST, false, b"u1");
+    c.queue(BROADCAST, true, b"r1");
+    c.queue(BROADCAST, false, b"u2");
+    c.queue(BROADCAST, true, b"r2");
+    c.flush(2.0);
+    let frames = binaries(c.drain());
+    let multis: Vec<_> = frames.iter().filter(|f| f[0] == RELAY_MULTI).collect();
+    assert_eq!(multis.len(), 1, "{frames:?}");
+    let (kind, mids, payload) = multi_parts(multis[0]);
+    assert_eq!(mids, vec![2, 3, 4]);
+    // The multi: the two unreliable messages and nothing else.
+    let mut as_frame = vec![kind, 0, 1];
+    as_frame.extend_from_slice(&payload);
+    let inside = unpack(&as_frame);
+    assert_eq!(
+        inside,
+        vec![
+            [&[crate::link::UNREL][..], b"u1"].concat(),
+            [&[crate::link::UNREL][..], b"u2"].concat()
+        ]
+    );
+    assert!(multi_payload_unreliable(kind, &payload));
+    // The reliable ones: per member, one frame each, only ARQ traffic.
+    let own: Vec<_> = frames.iter().filter(|f| f[0] != RELAY_MULTI).collect();
+    let to: Vec<u16> = own.iter().map(|f| u16::from_be_bytes([f[1], f[2]])).collect();
+    assert_eq!(to, vec![2, 3, 4], "{frames:?}");
+    for f in &own {
+        let ds = unpack(f);
+        assert!(ds.iter().all(|d| d[0] == REL || d[0] == ACK), "{f:?}");
+        assert_eq!(ds.len(), 2);
+    }
+    // And each member hears all four.
+    let mut b = relay_pair(2);
+    let got = deliver(&mut b, &edge_delivers(&frames, 2), 3.0);
+    let mut got: Vec<_> = got.into_iter().map(|(r, m)| (r, String::from_utf8(m).unwrap())).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (false, "u1".into()),
+            (false, "u2".into()),
+            (true, "r1".into()),
+            (true, "r2".into())
+        ]
+    );
+}
+
+#[test]
+fn the_multi_check_refuses_anything_but_unreliable_messages() {
+    use crate::link::{ACK, PING, PONG, REL, UNREL};
+    let bundle = |ds: &[&[u8]]| {
+        let mut p = vec![ds.len() as u8];
+        for d in ds {
+            p.extend_from_slice(&(d.len() as u16).to_le_bytes());
+            p.extend_from_slice(d);
+        }
+        p
+    };
+    assert!(multi_payload_unreliable(RELAY_FRAME, &[UNREL, 1]));
+    assert!(multi_payload_unreliable(RELAY_BUNDLE, &bundle(&[&[UNREL, 1], &[UNREL]])));
+    for bad in [REL, ACK, PING, PONG] {
+        assert!(!multi_payload_unreliable(RELAY_FRAME, &[bad, 1]));
+        assert!(!multi_payload_unreliable(RELAY_BUNDLE, &bundle(&[&[UNREL, 1], &[bad, 1]])));
+    }
+    assert!(!multi_payload_unreliable(RELAY_FRAME, &[]));
+    assert!(!multi_payload_unreliable(RELAY_BUNDLE, &[]));
+    assert!(!multi_payload_unreliable(RELAY_BUNDLE, &[0]));
+    // Short, or trailing bytes after the count says it is done.
+    assert!(!multi_payload_unreliable(RELAY_BUNDLE, &[2, 2, 0, UNREL, 1]));
+    let mut extra = bundle(&[&[UNREL, 1]]);
+    extra.push(REL);
+    assert!(!multi_payload_unreliable(RELAY_BUNDLE, &extra));
+    assert!(!multi_payload_unreliable(RELAY_MULTI, &[UNREL]));
+}
