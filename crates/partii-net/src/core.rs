@@ -2370,6 +2370,20 @@ fn relay_multi_frames(ws_out: Vec<(u16, Vec<Vec<u8>>)>) -> Vec<Vec<u8>> {
     out
 }
 
+/// Whether a relay frame on its way up holds unreliable messages only, so a
+/// driver may drop it rather than send it late: a `RELAY_MULTI` (unreliable by
+/// construction), or a `RELAY_FRAME` / `RELAY_BUNDLE` whose every datagram is
+/// `UNREL`. Reliable data, acks, pings and pongs never are.
+pub fn relay_frame_droppable(f: &[u8]) -> bool {
+    match f.first() {
+        Some(&RELAY_MULTI) => true,
+        Some(&k) if (k == RELAY_FRAME || k == RELAY_BUNDLE) && f.len() > 3 => {
+            multi_payload_unreliable(k, &f[3..])
+        }
+        _ => false,
+    }
+}
+
 /// Whether a relay payload of `kind` holds unreliable messages (`UNREL`)
 /// only: a `RELAY_FRAME`'s one datagram, or every datagram of a
 /// `RELAY_BUNDLE` (`[n]{[len u16 LE][bytes]}`, read in full; a malformed one

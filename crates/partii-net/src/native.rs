@@ -6,7 +6,9 @@
 //! webrtc-rs 0.21 relays over UDP TURN only. When UDP is blocked, a native
 //! client plays over the ws relay (the last rung, always on 443).
 
-use crate::core::{Action, Config, Core, Event, IceServer, LEAVE_MAX_MS, TICK_MS};
+use crate::core::{
+    relay_frame_droppable, Action, Config, Core, Event, IceServer, LEAVE_MAX_MS, TICK_MS,
+};
 use crate::link::PathId;
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
@@ -490,7 +492,7 @@ async fn actor(
                 }
                 Action::SendBinary(b) => {
                     if let Some(s) = &sock_out {
-                        let _ = s.bulk.try_send(Message::binary(b));
+                        let _ = s.bulk.try_send(Bulk::new(b));
                     }
                 }
                 Action::CreatePc {
@@ -735,29 +737,65 @@ fn apply_other(
 /// a text frame may now pass relay frames queued before it.
 struct SockOut {
     text: async_channel::Sender<Message>,
-    bulk: async_channel::Sender<Message>,
+    bulk: async_channel::Sender<Bulk>,
+}
+
+/// How long an unreliable relay frame may wait in the session socket's queue.
+/// Past it the frame is dropped, not sent: a host flooding the relay faster
+/// than its link would otherwise send every frame seconds late (and the edge
+/// drop most of them anyway). Reliable frames always go; the ARQ needs them.
+const RELAY_QUEUE_MS: u64 = 250;
+
+/// A relay frame in the socket's queue: when it was queued, and whether it
+/// may be dropped (`relay_frame_droppable`).
+struct Bulk {
+    at: Instant,
+    droppable: bool,
+    msg: Message,
+}
+
+impl Bulk {
+    fn new(frame: Vec<u8>) -> Self {
+        Bulk {
+            at: Instant::now(),
+            droppable: relay_frame_droppable(&frame),
+            msg: Message::binary(frame),
+        }
+    }
 }
 
 /// Write queued frames to `sink` until a queue closes or a write fails:
-/// every waiting text frame before the next relay frame.
+/// every waiting text frame before the next relay frame. An unreliable relay
+/// frame that has waited longer than `max_age` is dropped instead of sent
+/// (`RELAY_QUEUE_MS`); the rest go in order.
 async fn write_frames<S>(
     sink: &mut S,
     text: &async_channel::Receiver<Message>,
-    bulk: &async_channel::Receiver<Message>,
-) where
+    bulk: &async_channel::Receiver<Bulk>,
+    max_age: Duration,
+) -> u64
+where
     S: futures_util::Sink<Message> + Unpin,
 {
+    let mut dropped = 0u64;
     loop {
         let m = tokio::select! {
             biased;
             m = text.recv() => m,
-            m = bulk.recv() => m,
+            b = bulk.recv() => match b {
+                Ok(b) if b.droppable && b.at.elapsed() > max_age => {
+                    dropped += 1;
+                    continue;
+                }
+                b => b.map(|b| b.msg),
+            },
         };
         let Ok(m) = m else { break };
         if sink.send(m).await.is_err() {
             break;
         }
     }
+    dropped
 }
 
 /// The upgrade request: the URL (no conn in it) plus `Sec-WebSocket-Protocol`
@@ -785,7 +823,7 @@ async fn socket(
     protocols: Vec<String>,
     epoch: u64,
     text: async_channel::Receiver<Message>,
-    bulk: async_channel::Receiver<Message>,
+    bulk: async_channel::Receiver<Bulk>,
     io: async_channel::Sender<Io>,
 ) {
     let Ok(req) = ws_request(&url, &protocols) else {
@@ -806,7 +844,11 @@ async fn socket(
     let (mut sink, mut stream) = ws.split();
     let _ = io.send(Io::SockOpen(epoch)).await;
     let writer = async {
-        write_frames(&mut sink, &text, &bulk).await;
+        let dropped =
+            write_frames(&mut sink, &text, &bulk, Duration::from_millis(RELAY_QUEUE_MS)).await;
+        if dropped > 0 && trace() {
+            eprintln!("[partii {}ms] socket dropped {dropped} stale unreliable relay frames", t_ms());
+        }
         let _ = sink.close().await;
     };
     let reader = async {
@@ -1139,7 +1181,7 @@ fn selected_pair(report: &RTCStatsReport) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{post_leave, socket, write_frames, Io};
+    use super::{post_leave, socket, write_frames, Bulk, Io};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -1322,12 +1364,12 @@ mod tests {
             // Four seconds of relay frames already queued on a 1 ms-a-frame link:
             // in one queue the ping would wait them all out, past SOCK_DEAD_MS.
             for _ in 0..4_000 {
-                bulk_tx.try_send(Message::binary(vec![0u8; 800])).unwrap();
+                bulk_tx.try_send(Bulk::new(vec![0u8; 800])).unwrap();
             }
             let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut sink = slow_link(Duration::from_millis(1), log.clone());
             let writer = tokio::spawn(async move {
-                write_frames(&mut sink, &text_rx, &bulk_rx).await;
+                write_frames(&mut sink, &text_rx, &bulk_rx, Duration::from_secs(60)).await;
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
             let asked = Instant::now();
@@ -1371,7 +1413,7 @@ mod tests {
             let (text_tx, text_rx) = async_channel::unbounded();
             let (bulk_tx, bulk_rx) = async_channel::unbounded();
             for i in 0..50u8 {
-                bulk_tx.try_send(Message::binary(vec![i])).unwrap();
+                bulk_tx.try_send(Bulk::new(vec![i])).unwrap();
                 if i % 10 == 0 {
                     text_tx.try_send(Message::text(format!("{i}"))).unwrap();
                 }
@@ -1387,7 +1429,7 @@ mod tests {
                     Ok::<(), ()>(())
                 }
             }));
-            write_frames(&mut sink, &text_rx, &bulk_rx).await;
+            write_frames(&mut sink, &text_rx, &bulk_rx, Duration::from_secs(60)).await;
             let got = got.lock().unwrap();
             let texts: Vec<String> = got
                 .iter()
@@ -1403,6 +1445,93 @@ mod tests {
                 .map(|m| m.clone().into_data()[0])
                 .collect();
             assert!(bins.windows(2).all(|w| w[0] < w[1]), "{bins:?}");
+        });
+    }
+
+    /// A relay frame to member 2: `UNREL` (droppable) or `REL` (reliable data),
+    /// tagged with `i` so the test can tell them apart.
+    fn relay(reliable: bool, i: u16) -> Vec<u8> {
+        let mut f = vec![crate::core::RELAY_FRAME, 0, 2];
+        f.push(if reliable { 0x30 } else { 0x20 });
+        f.extend_from_slice(&i.to_be_bytes());
+        f
+    }
+
+    #[test]
+    fn only_reliable_and_ping_frames_are_never_dropped() {
+        use crate::core::relay_frame_droppable;
+        assert!(relay_frame_droppable(&relay(false, 1)));
+        assert!(!relay_frame_droppable(&relay(true, 1)));
+        // ack, ping, pong
+        for tag in [0x31u8, 0x10, 0x11] {
+            assert!(!relay_frame_droppable(&[crate::core::RELAY_FRAME, 0, 2, tag, 0]));
+        }
+        // A bundle is droppable only when every datagram is UNREL.
+        let bundle = |tags: &[u8]| {
+            let mut f = vec![crate::core::RELAY_BUNDLE, 0, 2, tags.len() as u8];
+            for t in tags {
+                f.extend_from_slice(&2u16.to_le_bytes());
+                f.extend_from_slice(&[*t, 9]);
+            }
+            f
+        };
+        assert!(relay_frame_droppable(&bundle(&[0x20, 0x20])));
+        assert!(!relay_frame_droppable(&bundle(&[0x20, 0x30])));
+        assert!(!relay_frame_droppable(&[]));
+        assert!(!relay_frame_droppable(&[crate::core::RELAY_FRAME, 0, 2]));
+    }
+
+    #[test]
+    fn a_relay_flood_on_a_slow_link_sends_unreliable_frames_at_most_250_ms_late() {
+        rt().block_on(async {
+            let (text_tx, text_rx) = async_channel::unbounded::<Message>();
+            let (bulk_tx, bulk_rx) = async_channel::unbounded();
+            // 2 s of frames (1100 a second, one reliable in ten) on a link that
+            // writes one every 2 ms: about twice what it can carry.
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Instant, u16, bool)>::new()));
+            let l = log.clone();
+            let mut sink = Box::pin(futures_util::sink::unfold((), move |(), m: Message| {
+                let l = l.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    let d = m.into_data();
+                    l.lock().unwrap().push((Instant::now(), u16::from_be_bytes([d[4], d[5]]), d[3] == 0x30));
+                    Ok::<(), ()>(())
+                }
+            }));
+            let writer = tokio::spawn(async move {
+                write_frames(&mut sink, &text_rx, &bulk_rx, Duration::from_millis(250)).await
+            });
+            let mut queued = Vec::new();
+            let start = Instant::now();
+            for i in 0..2_200u16 {
+                let reliable = i % 10 == 0;
+                queued.push((Instant::now(), reliable));
+                bulk_tx.try_send(Bulk::new(relay(reliable, i))).unwrap();
+                let due = start + Duration::from_micros(909 * (i as u64 + 1));
+                tokio::time::sleep_until(due.into()).await;
+            }
+            // The writer drains the relay queue, then ends on its close (a closed
+            // text queue would end it at once, with frames still queued).
+            drop(bulk_tx);
+            let dropped = writer.await.unwrap();
+            drop(text_tx);
+            let log = log.lock().unwrap();
+            assert!(dropped > 0, "nothing dropped on a link half as fast as the flood");
+            assert_eq!(log.len() as u64 + dropped, 2_200);
+            // Every reliable frame went, in order with the rest.
+            let rel: Vec<u16> = log.iter().filter(|e| e.2).map(|e| e.1).collect();
+            assert_eq!(rel, (0..2_200u16).step_by(10).collect::<Vec<_>>());
+            assert!(log.windows(2).all(|w| w[0].1 < w[1].1), "out of order");
+            // No unreliable frame left later than the cap plus the write in flight
+            // (and some slack for a loaded host).
+            let worst = log
+                .iter()
+                .filter(|e| !e.2)
+                .map(|e| e.0.duration_since(queued[e.1 as usize].0))
+                .max()
+                .unwrap();
+            assert!(worst < Duration::from_millis(250 + 100), "an unreliable frame went {worst:?} late");
         });
     }
 }
