@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `partii-net`: **leaving always lands, fast.** A host's `leave()` used to be lost when its socket was busy or reconnecting (a host flooding the relay gets its socket closed every few seconds): guests then waited out the away grace and saw `host_lost`. Now, on an edge that acks leaves, the leave goes on the socket with the room's code, and if no ack comes within 300 ms (or the socket is down) it goes once more as `POST /v1/leave`. Either way the edge takes it once and guests get `room_closed host_left` at once. Older edges get the plain `leave` as before.
+  - **Bounded, awaitable:** the leave is over within about 500 ms. Native: `Engine::leave_wait() -> bool` blocks until then (`true` when partii is known to have it); dropping the `Engine` waits for it too (it also leaves now when the drop lands mid-flood behind queued sends). Web: `WebEngine.leave()` returns a Promise of that boolean (the POST is a `fetch` with `keepalive`, so it outlives a closing page); Rust on wasm: `Engine::leave_wait().await`. `leave()` still returns at once.
+  - A socket that resumes while the edge still holds the room this engine left leaves it again instead of taking it back.
+  - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
+
 ## 0.2.1 (2026-11-25)
 
 Every SDK crate moves to 0.2.1. Patch bump: one new `Config` field, on by default.

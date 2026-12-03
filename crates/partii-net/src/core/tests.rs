@@ -718,7 +718,7 @@ fn hello_says_fresh_only_before_the_first_welcome() {
     c.on_socket_open(0.0);
     let h = texts(&c.drain());
     assert_eq!(h[0]["fresh"], true);
-    assert_eq!(h[0]["caps"], json!(["reset", "net_stats", "relay_multi"]), "the away grace is opt-in");
+    assert_eq!(h[0]["caps"], json!(["reset", "net_stats", "relay_multi", "leave_ack"]), "the away grace is opt-in");
     c.on_text(
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#,
         1.0,
@@ -781,7 +781,7 @@ fn hello_opts_in_to_away_only_when_asked() {
     c.cfg.away = true;
     c.tick(0.0);
     c.on_socket_open(0.0);
-    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "away", "net_stats", "relay_multi"]));
+    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "away", "net_stats", "relay_multi", "leave_ack"]));
     // The web engine's JSON config may leave every optional field out; away is off then.
     let cfg: Config = serde_json::from_str(r#"{"edge":"https://e","key":"pk"}"#).unwrap();
     assert!(!cfg.away && !cfg.no_webrtc && cfg.conn.is_empty());
@@ -2036,7 +2036,7 @@ fn net_stats_only_when_the_edge_asks_and_only_from_one_end() {
     c.cfg.no_net_stats = true;
     c.tick(0.0);
     c.on_socket_open(0.0);
-    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "relay_multi"]));
+    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "relay_multi", "leave_ack"]));
     c.on_text(
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[],"net_stats_ms":30000}"#,
         0.0,
@@ -2845,4 +2845,172 @@ fn a_held_join_whose_socket_comes_up_late_fails_once_and_is_not_sent() {
     evs.extend(events(&c.drain()));
     assert_eq!(outcomes(&evs, id), (1, 0), "no late success, no second failure");
     assert!(c.room().is_none());
+}
+
+// ── Leaving (PROTOCOL.md "Leaving"): ack on the socket, else POST once ──
+
+/// A host in room ABCDE on an edge that does (`ack`) or doesn't ack leaves.
+fn leave_host(ack: bool) -> Core {
+    let mut c = core(true);
+    c.tick(0.0);
+    c.on_socket_open(0.0);
+    let w = if ack {
+        json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": [], "leave_ack": true})
+    } else {
+        json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": []})
+    };
+    c.on_text(&w.to_string(), 0.0);
+    let id = c.create("g", Some(4), "game", "H", Value::Null);
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(1, &[1, 2])}).to_string(), 0.0);
+    c.drain();
+    c
+}
+
+fn posts(actions: &[Action]) -> Vec<(String, Value)> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::PostLeave { url, body } => Some((url.clone(), serde_json::from_str(body).unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn leave_on_an_acking_edge_sends_the_code_and_ends_on_the_ack() {
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    let id = c.leave();
+    let acts = c.drain();
+    let sent = texts(&acts);
+    assert_eq!(sent, vec![json!({"t": "leave", "code": "ABCDE", "id": id})]);
+    assert!(c.room().is_none(), "out of the room at once");
+    assert!(c.leaving());
+    assert_eq!(c.leave_landed(), None);
+    assert!(events(&acts).is_empty());
+    c.on_text(&json!({"t": "ok", "id": id, "left": true, "code": "ABCDE"}).to_string(), 1_050.0);
+    assert!(!c.leaving());
+    assert_eq!(c.leave_landed(), Some(true));
+    // Nothing more: no POST, no event, ever.
+    let later = run(&mut c, 1_050.0, 3_000.0);
+    assert!(posts(&later).is_empty());
+    assert!(events(&later).iter().all(|e| !matches!(e, Event::Failed { .. })));
+}
+
+#[test]
+fn leave_without_an_ack_posts_once_after_300_ms_and_is_over_by_500() {
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    let id = c.leave();
+    c.drain();
+    c.tick(1_000.0 + LEAVE_ACK_MS - 10.0);
+    assert!(posts(&c.drain()).is_empty(), "waits for the ack first");
+    c.tick(1_000.0 + LEAVE_ACK_MS);
+    let p = posts(&c.drain());
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].0, "https://edge.example/v1/leave");
+    assert_eq!(p[0].1, json!({"conn": "c".repeat(20), "key": "pk", "code": "ABCDE"}));
+    c.tick(1_000.0 + LEAVE_ACK_MS + 50.0);
+    assert!(posts(&c.drain()).is_empty(), "once");
+    assert!(c.leaving());
+    c.on_leave_posted(true);
+    assert!(!c.leaving());
+    assert_eq!(c.leave_landed(), Some(true));
+    // The socket's ack arriving late changes nothing and says nothing.
+    c.on_text(&json!({"t": "ok", "id": id, "left": false}).to_string(), 1_400.0);
+    c.on_text(&json!({"t": "err", "id": id, "code": "internal", "message": "x"}).to_string(), 1_400.0);
+    assert!(events(&c.drain()).is_empty());
+    assert_eq!(c.leave_landed(), Some(true));
+
+    // A POST that never answers: over at LEAVE_MAX_MS all the same.
+    let mut d = leave_host(true);
+    d.tick(1_000.0);
+    d.leave();
+    d.tick(1_000.0 + LEAVE_ACK_MS);
+    d.tick(1_000.0 + LEAVE_MAX_MS - 1.0);
+    assert!(d.leaving());
+    d.tick(1_000.0 + LEAVE_MAX_MS);
+    assert!(!d.leaving());
+    assert_eq!(d.leave_landed(), Some(false));
+}
+
+#[test]
+fn leave_posts_at_once_when_the_socket_is_down_or_drops() {
+    // Down already (a flooding host between 1006s): no socket leave, the POST now, no Failed.
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    c.on_socket_closed(1_000.0);
+    c.drain();
+    let id = c.leave();
+    let acts = c.drain();
+    assert!(texts(&acts).iter().all(|t| t["t"] != "leave"));
+    assert_eq!(posts(&acts).len(), 1);
+    assert!(events(&acts).iter().all(|e| !matches!(e, Event::Failed { req, .. } if *req == id)));
+    assert!(c.leaving());
+
+    // Drops right after the leave went on it: the POST goes then, not 300 ms later.
+    let mut d = leave_host(true);
+    d.tick(1_000.0);
+    let id = d.leave();
+    d.drain();
+    d.on_socket_closed(1_010.0);
+    let acts = d.drain();
+    assert_eq!(posts(&acts).len(), 1);
+    assert!(events(&acts).iter().all(|e| !matches!(e, Event::Failed { req, .. } if *req == id)));
+    d.tick(1_000.0 + LEAVE_ACK_MS);
+    assert!(posts(&d.drain()).is_empty(), "once");
+}
+
+#[test]
+fn an_error_reply_to_the_leave_posts_it() {
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    let id = c.leave();
+    c.drain();
+    c.on_text(&json!({"t": "err", "id": id, "code": "internal", "message": "x"}).to_string(), 1_020.0);
+    let acts = c.drain();
+    assert_eq!(posts(&acts).len(), 1);
+    assert!(events(&acts).is_empty());
+}
+
+#[test]
+fn a_resume_that_finds_the_left_room_leaves_it_again_instead_of_taking_it_back() {
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    c.on_socket_closed(1_000.0);
+    c.leave();
+    c.drain();
+    c.on_leave_posted(false);
+    // The socket comes back and the edge still holds the seat.
+    c.tick(2_000.0);
+    c.on_socket_open(2_000.0);
+    c.drain();
+    c.on_text(
+        &json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": [], "leave_ack": true, "room": room(1, &[1, 2])}).to_string(),
+        2_000.0,
+    );
+    let acts = c.drain();
+    let sent = texts(&acts);
+    let leaves: Vec<&Value> = sent.iter().filter(|t| t["t"] == "leave").collect();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0]["code"], "ABCDE");
+    assert!(c.room().is_none());
+    let ev = events(&acts);
+    assert!(ev.iter().all(|e| !matches!(e, Event::Resumed { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, Event::Online { resumed: true, .. })));
+    // A later room of its own is entered as usual.
+    let id = c.create("g", Some(4), "game", "H", Value::Null);
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(1, &[1])}).to_string(), 2_100.0);
+    assert!(c.room().is_some());
+}
+
+#[test]
+fn leave_on_an_older_edge_is_exactly_as_before() {
+    let mut c = leave_host(false);
+    let id = c.leave();
+    let acts = c.drain();
+    assert_eq!(texts(&acts), vec![json!({"t": "leave", "id": id})]);
+    assert!(!c.leaving());
+    assert!(posts(&acts).is_empty());
+    assert!(posts(&run(&mut c, 0.0, 2_000.0)).is_empty());
 }

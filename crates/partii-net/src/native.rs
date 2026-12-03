@@ -6,7 +6,7 @@
 //! webrtc-rs 0.21 relays over UDP TURN only. When UDP is blocked, a native
 //! client plays over the ws relay (the last rung, always on 443).
 
-use crate::core::{Action, Config, Core, Event, IceServer, TICK_MS};
+use crate::core::{Action, Config, Core, Event, IceServer, LEAVE_MAX_MS, TICK_MS};
 use crate::link::PathId;
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
@@ -41,6 +41,8 @@ enum Cmd {
         reply: async_channel::Sender<u32>,
     },
     Leave,
+    /// Leave and say when it's over: whether the edge is known to have it.
+    LeaveWait(async_channel::Sender<bool>),
     Update(Value),
     Kick(u16),
     MemberUpdate {
@@ -70,6 +72,8 @@ enum Io {
     SockText(u64, String),
     SockBinary(u64, Vec<u8>),
     SockClosed(u64),
+    /// A `POST /v1/leave` ended (true: 2xx).
+    LeavePosted(bool),
     PcSignal {
         mid: u16,
         path: PathId,
@@ -232,8 +236,28 @@ impl Engine {
         });
         rx.recv_blocking().unwrap_or(0)
     }
+    /// Leave the room. Returns at once; the leave is made sure of in the
+    /// background (an ack on the socket, else `POST /v1/leave`; PROTOCOL.md
+    /// "Leaving"). A quit path that must know it went uses `leave_wait`.
     pub fn leave(&self) {
         let _ = self.cmd.try_send(Cmd::Leave);
+    }
+    /// Leave the room and wait until the leave is over: acked on the socket,
+    /// or sent by `POST /v1/leave` when no ack came within ~300 ms or the
+    /// socket was down. Bounded: returns within about 500 ms (`LEAVE_MAX_MS`)
+    /// whatever the network does. `true` when the edge is known to have it.
+    pub fn leave_wait(&self) -> bool {
+        let (tx, rx) = async_channel::bounded(1);
+        if self.cmd.try_send(Cmd::LeaveWait(tx)).is_err() {
+            return false;
+        }
+        let deadline = Duration::from_millis(LEAVE_MAX_MS as u64 + 150);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self._rt.spawn(async move {
+            let r = tokio::time::timeout(deadline, rx.recv()).await;
+            let _ = done_tx.send(matches!(r, Ok(Ok(true))));
+        });
+        done_rx.recv_timeout(deadline + Duration::from_millis(50)).unwrap_or(false)
     }
     /// Host only: change the room, e.g. `{"joinable": false}` or `{"away_grace_ms": 60000}`.
     pub fn update(&self, patch: Value) {
@@ -294,11 +318,12 @@ impl Engine {
 
 impl Drop for Engine {
     /// Leaves the room (so others see it at once, not after the seat grace)
-    /// and gives the actor a moment to say so before the runtime stops.
+    /// and gives the actor up to ~500 ms to make sure of it (the ack, else
+    /// `POST /v1/leave`) before the runtime stops.
     fn drop(&mut self) {
         let _ = self.cmd.try_send(Cmd::Shutdown);
         if let Ok(done) = self.done.lock() {
-            let _ = done.recv_timeout(Duration::from_millis(400));
+            let _ = done.recv_timeout(Duration::from_millis(LEAVE_MAX_MS as u64 + 150));
         }
     }
 }
@@ -332,7 +357,11 @@ async fn actor(
     let mut pcs: HashMap<(u16, PathId), PcHandle> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS as u64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut quitting = false;
+    // Shutting down: when to stop at the latest (a leave on its way ends
+    // well before; LEAVE_MAX_MS).
+    let mut quitting: Option<Instant> = None;
+    let mut leave_waiters: Vec<async_channel::Sender<bool>> = Vec::new();
+    let mut shutdown = false;
     loop {
         // Biased: commands, then inbound data, then the timer. After a
         // freeze (a backgrounded app) the socket holds frames that must be
@@ -343,6 +372,7 @@ async fn actor(
                 Ok(Cmd::Create { game, kind, name, meta, settings, reply }) => { let _ = reply.try_send(core.create_with(&game, &kind, &name, meta, settings)); }
                 Ok(Cmd::Join { code, kind, name, meta, settings, reply }) => { let _ = reply.try_send(core.join_with(&code, &kind, &name, meta, settings)); }
                 Ok(Cmd::Leave) => { core.leave(); }
+                Ok(Cmd::LeaveWait(reply)) => { core.leave(); leave_waiters.push(reply); }
                 Ok(Cmd::Update(p)) => { core.update(p); }
                 Ok(Cmd::Kick(m)) => { core.kick(m); }
                 Ok(Cmd::MemberUpdate { name, meta, reply }) => { let _ = reply.try_send(core.member_update(name.as_deref(), meta)); }
@@ -359,8 +389,11 @@ async fn actor(
                             Ok(Cmd::Send { to, reliable, bytes }) => core.queue(to, reliable, &bytes),
                             Ok(other) => {
                                 core.flush(now());
-                                if !apply_other(&mut core, other) {
-                                    return;
+                                if !apply_other(&mut core, other, &mut leave_waiters) {
+                                    // Shutdown behind the sends (a game quitting
+                                    // mid-flood): it still leaves, below.
+                                    shutdown = true;
+                                    break;
                                 }
                             }
                             Err(_) => break,
@@ -373,11 +406,11 @@ async fn actor(
                 Ok(Cmd::Stats(reply)) => { let _ = reply.try_send(core.stats()); }
                 Ok(Cmd::Blackhole(p, on)) => core.blackhole(p, on),
                 Ok(Cmd::Shutdown) | Err(_) => {
-                    if core.room().is_none() || sock_out.is_none() {
+                    if quitting.is_some() {
+                        // The Engine is gone (Drop stopped waiting): stop now.
                         break;
                     }
-                    core.leave();
-                    quitting = true;
+                    shutdown = true;
                 }
             },
             io = io_rx.recv() => {
@@ -396,6 +429,7 @@ async fn actor(
                     Io::SockText(e, s) if e == sock_epoch => core.on_text(&s, t),
                     Io::SockBinary(e, b) if e == sock_epoch => core.on_binary(&b, t),
                     Io::SockClosed(e) if e == sock_epoch => { sock_out = None; core.on_socket_closed(t); }
+                    Io::LeavePosted(ok) => core.on_leave_posted(ok),
                     Io::PcSignal { mid, path, gen, signal } => core.on_pc_signal(mid, path, gen, signal),
                     Io::PcOpen { mid, path, gen } => core.on_pc_open(mid, path, gen, t),
                     Io::PcClosed { mid, path, gen } => core.on_pc_closed(mid, path, gen, t),
@@ -405,6 +439,24 @@ async fn actor(
                 }
             }
             _ = tick.tick() => core.tick(now()),
+        }
+        if shutdown {
+            shutdown = false;
+            if quitting.is_none() {
+                if core.room().is_none() && !core.leaving() {
+                    break;
+                }
+                if core.room().is_some() {
+                    core.leave();
+                }
+                if sock_out.is_none() && !core.leaving() {
+                    break;
+                }
+                // Up to LEAVE_MAX_MS for a leave the edge acks (or the POST);
+                // an older edge's goodbye needs only the socket writer's moment.
+                let wait = if core.leaving() { LEAVE_MAX_MS as u64 + 50 } else { 150 };
+                quitting = Some(Instant::now() + Duration::from_millis(wait));
+            }
         }
         for a in core.drain() {
             match a {
@@ -487,18 +539,108 @@ async fn actor(
                 Action::Emit(e) => {
                     let _ = events.try_send(e);
                 }
+                Action::PostLeave { url, body } => {
+                    let io = io_tx.clone();
+                    tokio::spawn(async move {
+                        let ok = post_leave(&url, &body).await;
+                        let _ = io.send(Io::LeavePosted(ok)).await;
+                    });
+                }
             }
         }
-        if quitting {
-            // Let the socket writer send the goodbye.
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        if !leave_waiters.is_empty() && !core.leaving() {
+            let landed = core.leave_landed().unwrap_or(false);
+            for w in leave_waiters.drain(..) {
+                let _ = w.try_send(landed);
+            }
+        }
+        if let Some(until) = quitting {
+            if core.leaving() && Instant::now() < until {
+                continue;
+            }
+            // Let the socket writer send the goodbye (and an ack-less edge's leave).
+            if !core.leaving() && Instant::now() < until {
+                tokio::time::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(150))).await;
+            }
             break;
         }
     }
 }
 
+/// `POST /v1/leave` (PROTOCOL.md "Leaving"): plain HTTP/1.1 over TLS (or
+/// TCP for `http://`), `text/plain` JSON body, `Connection: close`. True on
+/// a 2xx. Bounded: gives up after 400 ms (the leave itself is over by
+/// `LEAVE_MAX_MS`).
+async fn post_leave(url: &str, body: &str) -> bool {
+    tokio::time::timeout(Duration::from_millis(400), post_leave_inner(url, body))
+        .await
+        .unwrap_or(false)
+}
+
+async fn post_leave_inner(url: &str, body: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap_or(443)),
+        _ => (hostport, if tls { 443 } else { 80 }),
+    };
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: partii-net\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let Ok(tcp) = tokio::net::TcpStream::connect((host, port)).await else {
+        return false;
+    };
+    let _ = tcp.set_nodelay(true);
+    let mut head = [0u8; 16];
+    let n = if tls {
+        let Ok(name) = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()) else {
+            return false;
+        };
+        let conn = tokio_rustls::TlsConnector::from(crate::turn_tls::tls_config());
+        let Ok(mut s) = conn.connect(name, tcp).await else {
+            return false;
+        };
+        if s.write_all(req.as_bytes()).await.is_err() {
+            return false;
+        }
+        read_head(&mut s, &mut head).await
+    } else {
+        let mut s = tcp;
+        if s.write_all(req.as_bytes()).await.is_err() {
+            return false;
+        }
+        read_head(&mut s, &mut head).await
+    };
+    // "HTTP/1.1 200 ..."
+    n >= 12 && head.starts_with(b"HTTP/1.") && head[9] == b'2'
+}
+
+/// Read up to `buf.len()` bytes of the response (its status line's start).
+async fn read_head<S: tokio::io::AsyncRead + Unpin>(s: &mut S, buf: &mut [u8]) -> usize {
+    use tokio::io::AsyncReadExt;
+    let mut n = 0;
+    while n < buf.len() {
+        match s.read(&mut buf[n..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    n
+}
+
 /// A non-send command met while draining sends; false = shut down.
-fn apply_other(core: &mut Core, c: Cmd) -> bool {
+fn apply_other(core: &mut Core, c: Cmd, leave_waiters: &mut Vec<async_channel::Sender<bool>>) -> bool {
     match c {
         Cmd::Create {
             game,
@@ -522,6 +664,10 @@ fn apply_other(core: &mut Core, c: Cmd) -> bool {
         }
         Cmd::Leave => {
             core.leave();
+        }
+        Cmd::LeaveWait(reply) => {
+            core.leave();
+            leave_waiters.push(reply);
         }
         Cmd::Update(p) => {
             core.update(p);

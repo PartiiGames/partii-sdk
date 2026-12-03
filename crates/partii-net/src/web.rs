@@ -39,6 +39,9 @@ struct Inner {
     tick: Option<(i32, Closure<dyn FnMut()>)>,
     /// `close` was called: nothing more is done.
     closed: bool,
+    /// Promises from `leave_wait` (resolved with whether the edge has the
+    /// leave, once it is over).
+    leave_waiters: Vec<js_sys::Function>,
 }
 
 type Shared = Rc<RefCell<Inner>>;
@@ -59,6 +62,7 @@ fn perform(sh: &Shared) {
         }
         let actions = sh.borrow_mut().core.drain();
         if actions.is_empty() {
+            settle_leave(sh);
             return;
         }
         for a in actions {
@@ -108,9 +112,56 @@ fn perform(sh: &Shared) {
                     }
                 }
                 Action::Emit(e) => sh.borrow_mut().events.push(e),
+                Action::PostLeave { url, body } => post_leave(sh, url, body),
             }
         }
     }
+}
+
+/// Resolve `leave_wait` promises once the leave is over.
+fn settle_leave(sh: &Shared) {
+    let waiters = {
+        let mut i = sh.borrow_mut();
+        if i.leave_waiters.is_empty() || i.core.leaving() {
+            return;
+        }
+        std::mem::take(&mut i.leave_waiters)
+    };
+    let landed = sh.borrow().core.leave_landed().unwrap_or(false);
+    for f in waiters {
+        let _ = f.call1(&JsValue::NULL, &JsValue::from_bool(landed));
+    }
+}
+
+/// `POST /v1/leave` (PROTOCOL.md "Leaving"): a `fetch` with `keepalive`
+/// (it outlives a closing page) and a string body (`text/plain`: no CORS
+/// preflight). The outcome goes to the core.
+fn post_leave(sh: &Shared, url: String, body: String) {
+    let Some(win) = web_sys::window() else {
+        sh.borrow_mut().core.on_leave_posted(false);
+        return;
+    };
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_body(&JsValue::from_str(&body));
+    // web-sys has no setter for it; RequestInit is a plain dictionary.
+    let _ = Reflect::set(&init, &"keepalive".into(), &JsValue::TRUE);
+    let p = win.fetch_with_str_and_init(&url, &init);
+    let s = sh.clone();
+    spawn_local(async move {
+        let ok = match JsFuture::from(p).await {
+            Ok(r) => r
+                .dyn_into::<web_sys::Response>()
+                .map(|r| r.ok())
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if s.borrow().closed {
+            return;
+        }
+        s.borrow_mut().core.on_leave_posted(ok);
+        perform(&s);
+    });
 }
 
 fn connect(sh: &Shared, url: String) {
@@ -512,6 +563,7 @@ impl Engine {
             events: Vec::new(),
             tick: None,
             closed: false,
+            leave_waiters: Vec::new(),
         }));
         let s = sh.clone();
         let tick = Closure::<dyn FnMut()>::new(move || {
@@ -547,6 +599,11 @@ impl Engine {
             i.ws_epoch += 1;
             (i.tick.take(), i.ws.take(), std::mem::take(&mut i.pcs))
         };
+        // Nothing more will happen: a leave_wait still waiting hears false.
+        let waiters = std::mem::take(&mut self.sh.borrow_mut().leave_waiters);
+        for f in waiters {
+            let _ = f.call1(&JsValue::NULL, &JsValue::FALSE);
+        }
         if let (Some((id, _)), Some(win)) = (&tick, web_sys::window()) {
             win.clear_interval_with_handle(*id);
         }
@@ -620,9 +677,33 @@ impl Engine {
     ) -> u32 {
         self.act(|c| c.join_with(code, kind, name, meta, settings))
     }
+    /// Leave the room. Returns at once; the leave is made sure of in the
+    /// background (an ack on the socket, else `POST /v1/leave`; PROTOCOL.md
+    /// "Leaving"). A quit path that must know it went awaits `leave_wait`.
     pub fn leave(&self) {
         self.act(|c| {
             c.leave();
+        })
+    }
+    /// Leave the room; the future ends when the leave is over (acked, or
+    /// sent by `POST /v1/leave` when no ack came within ~300 ms or the
+    /// socket was down), within about 500 ms whatever the network does.
+    /// `true` when the edge is known to have it.
+    pub fn leave_wait(&self) -> impl std::future::Future<Output = bool> {
+        let p = self.leave_promise();
+        async move { JsFuture::from(p).await.ok().and_then(|v| v.as_bool()).unwrap_or(false) }
+    }
+    /// `leave_wait` as a Promise of a boolean (for `WebEngine::leave`).
+    fn leave_promise(&self) -> js_sys::Promise {
+        let sh = self.sh.clone();
+        js_sys::Promise::new(&mut |resolve, _reject| {
+            if sh.borrow().closed {
+                let _ = resolve.call1(&JsValue::NULL, &JsValue::FALSE);
+                return;
+            }
+            sh.borrow_mut().core.leave();
+            sh.borrow_mut().leave_waiters.push(resolve);
+            perform(&sh);
         })
     }
     pub fn update(&self, patch: Value) {
@@ -775,8 +856,13 @@ impl WebEngine {
             .member_update(v["name"].as_str(), v.get("meta").cloned())
     }
 
-    pub fn leave(&self) {
-        self.e.leave()
+    /// Leave the room. Returns a Promise that resolves (to `true` when the
+    /// edge is known to have the leave) once the leave is over: acked on the
+    /// socket, or sent once as `POST /v1/leave` (keepalive) when no ack came
+    /// within ~300 ms or the socket was down. Always within about 500 ms, so
+    /// a quit path can `await engine.leave()` before closing the page.
+    pub fn leave(&self) -> js_sys::Promise {
+        self.e.leave_promise()
     }
 
     /// Stop this engine WITHOUT leaving the room: clears its tick and closes

@@ -48,6 +48,16 @@ const PC_RECOVER_OPEN_MS: f64 = 4_500.0;
 /// land returns the same seat.
 pub const JOIN_RETRIES: u32 = 2;
 pub const JOIN_RETRY_MS: f64 = 250.0;
+/// The hello cap for the leave ack (PROTOCOL.md "Leaving"): an edge that
+/// takes it says `leave_ack: true` in its welcome, acks a `leave` with
+/// `left`/`code`, and takes `POST /v1/leave`.
+pub const LEAVE_ACK_CAP: &str = "leave_ack";
+/// How long `leave` waits for the edge's ack on the socket before it sends
+/// the same leave once as `POST /v1/leave`.
+pub const LEAVE_ACK_MS: f64 = 300.0;
+/// A leave is over by this long after `leave`, acked or not: a game's quit
+/// path can wait for it ([`Core::leaving`]).
+pub const LEAVE_MAX_MS: f64 = 500.0;
 pub use partii_protocol::room::{
     BROADCAST, RELAY_BUNDLE, RELAY_FRAME, RELAY_MULTI, RELAY_MULTI_CAP, RELAY_MULTI_MAX,
 };
@@ -333,6 +343,26 @@ pub enum Action {
         bytes: Vec<u8>,
     },
     Emit(Event),
+    /// Send this leave as an HTTPS POST (`POST /v1/leave`, PROTOCOL.md
+    /// "Leaving"): the socket is down or never acked the leave. Report the
+    /// outcome with [`Core::on_leave_posted`] (a driver that can't post
+    /// reports `false`). `body` is JSON; send it as `text/plain` (a browser
+    /// then needs no preflight) and, on the web, with `keepalive`.
+    PostLeave {
+        url: String,
+        body: String,
+    },
+}
+
+/// A leave on its way (PROTOCOL.md "Leaving"): sent on the socket and
+/// waiting for the ack, then once as a POST, over by `LEAVE_MAX_MS`.
+#[derive(Debug, Clone)]
+struct Leaving {
+    code: String,
+    /// The socket leave's request id (the ack is its reply).
+    req: u32,
+    started: f64,
+    posted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -367,6 +397,8 @@ enum Req {
     Join,
     Away,
     Auth,
+    /// A leave whose ack the engine waits for (`Leaving`).
+    Leave,
     Other,
 }
 
@@ -438,6 +470,21 @@ pub struct Core {
     net_ended: Vec<Value>,
     /// The edge takes `RELAY_MULTI` (its last welcome said `relay_multi: true`).
     relay_multi: bool,
+    /// The edge acks leaves and takes `POST /v1/leave` (its last welcome
+    /// said `leave_ack: true`).
+    leave_ack: bool,
+    /// A leave on its way (until acked, posted and answered, or
+    /// `LEAVE_MAX_MS`).
+    leaving: Option<Leaving>,
+    /// The room this engine last left, until it enters another: a resume
+    /// that finds the edge still holding it leaves again instead of taking
+    /// it back.
+    left_code: Option<String>,
+    /// How the last leave ended: `Some(true)` the edge has it (acked, or the
+    /// POST answered 2xx; an older edge: sent on a live socket),
+    /// `Some(false)` not known to have landed, `None` none yet or one on
+    /// its way.
+    leave_landed: Option<bool>,
 }
 
 impl Core {
@@ -473,6 +520,10 @@ impl Core {
             net_at: 0.0,
             net_ended: Vec::new(),
             relay_multi: false,
+            leave_ack: false,
+            leaving: None,
+            left_code: None,
+            leave_landed: None,
         }
     }
 
@@ -678,6 +729,14 @@ impl Core {
         }
         id
     }
+    /// Leave the room. The game is out of it at once (no more events from
+    /// it). On an edge that acks leaves (`leave_ack` in its welcome), the
+    /// leave is then made sure of (PROTOCOL.md "Leaving"): sent on the
+    /// socket with the room's code, and if no ack comes within
+    /// `LEAVE_ACK_MS` (or the socket isn't up) sent once more as
+    /// `POST /v1/leave` ([`Action::PostLeave`]). It's over within
+    /// `LEAVE_MAX_MS`; [`Core::leaving`] says while it isn't, so a quit
+    /// path can wait. An older edge gets the plain `leave` as before.
     pub fn leave(&mut self) -> u32 {
         for (_, id) in std::mem::take(&mut self.join_retry) {
             self.reqs.remove(&id);
@@ -685,9 +744,97 @@ impl Core {
         self.joins.clear();
         // The links' last numbers, while the edge still knows our room.
         self.send_net_stats(self.clock, true);
-        let id = self.request(Req::Other, json!({"t": "leave"}));
+        let code = self.room.as_ref().map(|r| r.code.clone());
+        self.leave_landed = None;
+        let id = match code {
+            Some(code) if self.leave_ack => {
+                let id = self.next_req;
+                self.next_req += 1;
+                let up = self.online();
+                if up {
+                    self.reqs.insert(id, Req::Leave);
+                    self.text(json!({"t": "leave", "code": code, "id": id}));
+                }
+                self.left_code = Some(code.clone());
+                self.leaving = Some(Leaving {
+                    code,
+                    req: id,
+                    started: self.clock,
+                    posted: false,
+                });
+                if !up {
+                    self.post_leave();
+                }
+                id
+            }
+            _ => {
+                self.leave_landed = Some(self.online());
+                self.request(Req::Other, json!({"t": "leave"}))
+            }
+        };
         self.left_room();
         id
+    }
+
+    /// A leave is on its way and not over yet (see [`Core::leave`]): a quit
+    /// path waits while this is true (never past `LEAVE_MAX_MS`).
+    pub fn leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// How the last [`Core::leave`] ended, once it has (`None` while it is
+    /// on its way): `true` when the edge is known to have it.
+    pub fn leave_landed(&self) -> Option<bool> {
+        if self.leaving.is_some() {
+            None
+        } else {
+            self.leave_landed
+        }
+    }
+
+    /// The `POST /v1/leave` a driver made for [`Action::PostLeave`] ended:
+    /// `ok` when the edge answered 2xx. Either way the leave is over.
+    pub fn on_leave_posted(&mut self, ok: bool) {
+        // Sent once (PROTOCOL.md "Leaving"): a failed POST isn't retried.
+        if self.leaving.take().is_some() {
+            self.leave_landed = Some(ok);
+        }
+    }
+
+    /// Send the pending leave once as `POST /v1/leave`.
+    fn post_leave(&mut self) {
+        let Some(l) = self.leaving.as_mut() else { return };
+        if l.posted {
+            return;
+        }
+        l.posted = true;
+        let code = l.code.clone();
+        let base = self.cfg.edge.trim_end_matches('/');
+        let base = if let Some(rest) = base.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = base.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            base.to_string()
+        };
+        let body = json!({"conn": self.cfg.conn, "key": self.cfg.key, "code": code}).to_string();
+        self.out.push_back(Action::PostLeave {
+            url: format!("{base}/v1/leave"),
+            body,
+        });
+    }
+
+    /// The leave's clock: POST after `LEAVE_ACK_MS` without an ack, give up
+    /// at `LEAVE_MAX_MS`.
+    fn leave_timers(&mut self, now: f64) {
+        let Some(l) = &self.leaving else { return };
+        let waited = now - l.started;
+        if waited >= LEAVE_MAX_MS {
+            self.leaving = None;
+            self.leave_landed = Some(false);
+        } else if waited >= LEAVE_ACK_MS && !l.posted {
+            self.post_leave();
+        }
     }
     /// Host only: change the room, e.g. `{"joinable": false}` or
     /// `{"away_grace_ms": 60000}` (holds already running keep their end).
@@ -834,6 +981,7 @@ impl Core {
 
     pub fn tick(&mut self, now: f64) {
         self.clock = now;
+        self.leave_timers(now);
         self.pump_queued(Some(now));
         if self.join_retry.iter().any(|(t, _)| now >= *t) {
             let (due, wait): (Vec<_>, Vec<_>) =
@@ -913,6 +1061,8 @@ impl Core {
         // One upload for an unreliable message several members get over the
         // ws relay (`RELAY_MULTI`), once the welcome says the edge takes it.
         caps.push(RELAY_MULTI_CAP);
+        // A leave the edge acks, with POST /v1/leave behind it (PROTOCOL.md "Leaving").
+        caps.push(LEAVE_ACK_CAP);
         let mut hello = json!({"t": "hello", "v": 1, "key": self.cfg.key, "client": self.cfg.client, "caps": caps, "fresh": !self.ever_up});
         if let Some(t) = &self.cfg.player_token {
             hello["player_token"] = json!(t);
@@ -947,6 +1097,10 @@ impl Core {
                 self.reqs.insert(id, kind);
                 continue;
             }
+            if kind == Req::Leave {
+                // The leave isn't lost with the socket: it goes by POST (below).
+                continue;
+            }
             if kind == Req::Auth {
                 // The resume's hello sends the token we had, so the edge
                 // switches back to it whether or not it took the auth.
@@ -968,6 +1122,8 @@ impl Core {
         if was_up {
             self.emit(Event::Offline);
         }
+        // A leave the socket never acked: by POST now, not after LEAVE_ACK_MS.
+        self.post_leave();
     }
 
     pub fn on_text(&mut self, text: &str, now: f64) {
@@ -1300,7 +1456,23 @@ impl Core {
         // An edge from before RELAY_MULTI never says it, and drops one
         // silently: then every flush stays per-member frames.
         self.relay_multi = m["relay_multi"].as_bool().unwrap_or(false);
+        self.leave_ack = m["leave_ack"].as_bool().unwrap_or(false);
         let resumed = m["resumed"].as_bool().unwrap_or(false);
+        let still_in = m["room"]["code"].as_str().map(str::to_string);
+        if resumed && self.room.is_none() && still_in.is_some() && still_in == self.left_code {
+            // The edge still holds the room this engine left (the leave died
+            // with the old socket): leave it again rather than take it back.
+            // Once on the edge, whichever of this and a POST lands first.
+            let code = still_in.unwrap_or_default();
+            let id = self.next_req;
+            self.next_req += 1;
+            self.reqs.insert(id, Req::Leave);
+            self.text(json!({"t": "leave", "code": code, "id": id}));
+            let relay = self.relay.clone();
+            self.emit(Event::Online { resumed, relay });
+            self.pump_queued(None);
+            return;
+        }
         if resumed {
             if let Ok(room) = serde_json::from_value::<Room>(m["room"].clone()) {
                 if self.room.is_none() {
@@ -1380,6 +1552,21 @@ impl Core {
                 }
             };
             self.emit(ev);
+            return;
+        }
+        if kind == Req::Leave {
+            // The ack (or a refusal): an `ok` means the edge has it, whatever
+            // `left` says (false: a POST or an earlier leave took the seat).
+            // A late one (the leave already over) is dropped: the game heard
+            // nothing about this request and hears nothing now.
+            if self.leaving.as_ref().is_some_and(|l| l.req == id) {
+                if m["t"] == "ok" {
+                    self.leaving = None;
+                    self.leave_landed = Some(true);
+                } else {
+                    self.post_leave();
+                }
+            }
             return;
         }
         if kind == Req::Away && m["t"] == "ok" {
@@ -1772,6 +1959,7 @@ impl Core {
     /// Just came into a room (created, joined, or a fresh engine resuming).
     fn entered(&mut self, want: Option<Topology>, raw: &Value, now: f64) {
         self.entered_at = now;
+        self.left_code = None;
         self.refused.clear();
         // Until the host announces, a member without a choice holds a mesh
         // (its member-to-member offers wait; see `pc_timers`).
