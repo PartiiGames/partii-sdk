@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `partii-net`: **reconnects back off from an overloaded edge.** Staging 2026-12-05: a session object closed its socket with 1013 ("Service overloaded; retry later") and refused reconnects ("Too many requests queued"); engines that reconnected at once each time only fed its queue.
+  - A socket now counts as up (the backoff starts over) only once it has stayed up `SOCK_STABLE_MS` (3 s) after its welcome. One that drops sooner, or any close with code 1013 (`CLOSE_TRY_AGAIN_LATER`), is a failed connect and waits its step of `[0, 250, 500, 1000, 2000, 4000]` ms.
+  - Each wait is stretched by up to 50% at random, so engines dropped together don't return in lockstep.
+  - **An engine stall is not a dead socket.** A tick that comes more than 2.5 s after the last one (a frozen tab, a blocked main thread) gives the socket a fresh silence window instead of dropping it unread; each such drop used to be one more socket on the conn.
+  - Web: **one live socket per conn.** On every reconnect the old socket's handlers are detached and it is closed at once; nothing it does later (a close that never finishes) reaches the engine. A handshake that fails with only an `error` event (Node's WebSocket) counts as the close, so the engine retries instead of waiting out the 5 s connect timeout.
+  - For drivers: `Core::on_socket_closed_code(now, Some(code))` passes the close code (`on_socket_closed(now)` is the same with none); the native and web drivers do.
+
 - `partii-net`: **leaving always lands, fast.** A host's `leave()` used to be lost when its socket was busy or reconnecting (a host flooding the relay gets its socket closed every few seconds): guests then waited out the away grace and saw `host_lost`. Now, on an edge that acks leaves, the leave goes on the socket with the room's code, and if no ack comes within 300 ms (or the socket is down) it goes once more as `POST /v1/leave`. Either way the edge takes it once and guests get `room_closed host_left` at once. Older edges get the plain `leave` as before.
   - **Bounded, awaitable:** the leave is over within about 500 ms. Native: `Engine::leave_wait() -> bool` blocks until then (`true` when partii is known to have it); dropping the `Engine` waits for it too (it also leaves now when the drop lands mid-flood behind queued sends). Web: `WebEngine.leave()` returns a Promise of that boolean (the POST is a `fetch` with `keepalive`, so it outlives a closing page); Rust on wasm: `Engine::leave_wait().await`. `leave()` still returns at once.
   - A socket that resumes while the edge still holds the room this engine left leaves it again instead of taking it back.

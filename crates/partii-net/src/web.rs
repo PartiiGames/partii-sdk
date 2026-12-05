@@ -164,7 +164,42 @@ fn post_leave(sh: &Shared, url: String, body: String) {
     });
 }
 
+/// Let a socket go at once: its handlers are detached first, so nothing it
+/// does later (a close handshake that never finishes, a late error) reaches
+/// the engine, and it is never counted as the conn's socket again. The close
+/// is only a courtesy to the edge, which closes older sockets of a conn
+/// itself when a newer one arrives.
+fn drop_socket(ws: WebSocket) {
+    ws.set_onopen(None);
+    ws.set_onmessage(None);
+    ws.set_onclose(None);
+    ws.set_onerror(None);
+    let _ = ws.close();
+}
+
+/// The current socket failed or closed (`code` when a close said one): it
+/// is let go and the core hears it once. Later events from it are dropped
+/// by epoch.
+fn socket_down(sh: &Shared, code: Option<u16>) {
+    let old = {
+        let mut i = sh.borrow_mut();
+        i.ws_epoch += 1;
+        i.ws.take()
+    };
+    if let Some(ws) = old {
+        drop_socket(ws);
+    }
+    sh.borrow_mut().core.on_socket_closed_code(now(), code);
+    perform(sh);
+}
+
 fn connect(sh: &Shared, url: String) {
+    // One live socket per conn: the old one goes before the new one opens,
+    // whatever state its close is in.
+    let old = sh.borrow_mut().ws.take();
+    if let Some(old) = old {
+        drop_socket(old);
+    }
     let Ok(ws) = WebSocket::new(&url) else {
         sh.borrow_mut().core.on_socket_closed(now());
         return;
@@ -173,9 +208,6 @@ fn connect(sh: &Shared, url: String) {
     let epoch = {
         let mut i = sh.borrow_mut();
         i.ws_epoch += 1;
-        if let Some(old) = i.ws.take() {
-            let _ = old.close();
-        }
         i.ws_epoch
     };
     let live = move |sh: &Shared| sh.borrow().ws_epoch == epoch;
@@ -211,14 +243,31 @@ fn connect(sh: &Shared, url: String) {
     }
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut()>::new(move || {
+        let f = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
             if live(&s) {
-                s.borrow_mut().ws = None;
-                s.borrow_mut().core.on_socket_closed(now());
-                perform(&s);
+                // The close code (1013: try again later) decides the backoff.
+                let code = e
+                    .dyn_ref::<web_sys::CloseEvent>()
+                    .map(|c| c.code())
+                    .or_else(|| Reflect::get(&e, &"code".into()).ok().and_then(|v| v.as_f64()).map(|c| c as u16));
+                socket_down(&s, code);
             }
         });
         ws.set_onclose(Some(f.as_ref().unchecked_ref()));
+        f.forget();
+    }
+    {
+        // A failed handshake (refused, 5xx, DNS) is an error and, in
+        // browsers, a close after it. Some runtimes (Node's WebSocket on a
+        // failed upgrade) fire only the error: the error alone counts as the
+        // close, so the engine always backs off and retries.
+        let s = sh.clone();
+        let f = Closure::<dyn FnMut(JsValue)>::new(move |_e: JsValue| {
+            if live(&s) {
+                socket_down(&s, None);
+            }
+        });
+        ws.set_onerror(Some(f.as_ref().unchecked_ref()));
         f.forget();
     }
     sh.borrow_mut().ws = Some(ws);
@@ -611,7 +660,7 @@ impl Engine {
         // cleared it can go.
         drop(tick);
         if let Some(ws) = ws {
-            let _ = ws.close();
+            drop_socket(ws);
         }
         for (_, p) in pcs {
             p.pc.close();

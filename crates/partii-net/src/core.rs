@@ -25,6 +25,20 @@ const SOCK_DEAD_MS: f64 = 2500.0;
 /// 10 s connect timeout would.
 const SOCK_CONNECT_TIMEOUT_MS: f64 = 5_000.0;
 const RECONNECT_BACKOFF_MS: [f64; 6] = [0.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+/// Each wait in `RECONNECT_BACKOFF_MS` is stretched by up to this fraction at
+/// random, so engines dropped together (an edge object refused, a network
+/// blip) don't come back in lockstep: a 1000 ms step is 1000-1500 ms.
+const RECONNECT_JITTER: f64 = 0.5;
+/// A socket only counts as up (the backoff starts over) once it has stayed up
+/// this long after its welcome. One that drops sooner was a failed connect:
+/// the edge object behind it may be overloaded (staging 2026-12-05: a
+/// session object closed its socket with 1013 and then refused reconnects
+/// with "Too many requests queued"), and reconnecting at once every time it
+/// welcomes and drops again only adds to its queue.
+pub const SOCK_STABLE_MS: f64 = 3_000.0;
+/// WebSocket close code "try again later" (Cloudflare: "Service overloaded;
+/// retry later"): always a failed connect, however long the socket was up.
+pub const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 const PC_RETRY_MS: [f64; 5] = [1000.0, 2000.0, 4000.0, 8000.0, 10000.0];
 /// A WebRTC path that has not opened by now is rebuilt. Opens take 1.5-5 s
 /// worldwide (relay-world, TURN over TLS included); a first attempt that
@@ -419,8 +433,16 @@ pub struct Core {
     cfg: Config,
     sock: Sock,
     ever_up: bool,
-    /// Failed connects since the socket was last up (drives the backoff).
+    /// Failed connects since the socket was last up for `SOCK_STABLE_MS`
+    /// (drives the backoff).
     attempt: usize,
+    /// When the current socket was welcomed (`SOCK_STABLE_MS`).
+    up_at: f64,
+    /// When the driver last ticked: a gap past `SOCK_DEAD_MS` means this
+    /// engine itself was stalled, not its socket (see `tick`).
+    last_tick: Option<f64>,
+    /// The reconnect jitter's random state (xorshift64*).
+    rng: u64,
     ice: Vec<IceServer>,
     relay: String,
     room: Option<Room>,
@@ -498,6 +520,9 @@ impl Core {
             sock: Sock::Down { retry_at: 0.0, abandoned: false },
             ever_up: false,
             attempt: 0,
+            up_at: 0.0,
+            last_tick: None,
+            rng: seed(),
             ice: Vec::new(),
             relay: "ws".into(),
             room: None,
@@ -1001,6 +1026,21 @@ impl Core {
 
     pub fn tick(&mut self, now: f64) {
         self.clock = now;
+        // A gap between ticks longer than the dead mark is this engine
+        // stalled (a blocked main thread, a throttled tab), not its socket:
+        // whatever arrived meanwhile is still queued for it to read. The
+        // socket gets a fresh silence window from now instead of being
+        // dropped before it is read (each drop was another socket on the conn).
+        if let Some(prev) = self.last_tick {
+            if now - prev > SOCK_DEAD_MS && matches!(self.sock, Sock::Up | Sock::Hello) {
+                self.last_rx = self.last_rx.max(now - SOCK_PING_MS);
+            }
+        }
+        self.last_tick = Some(now);
+        if matches!(self.sock, Sock::Up) && now - self.up_at >= SOCK_STABLE_MS {
+            // Up long enough: the next drop starts the backoff over.
+            self.attempt = 0;
+        }
         self.leave_timers(now);
         self.pump_queued(Some(now));
         if self.join_retry.iter().any(|(t, _)| now >= *t) {
@@ -1091,13 +1131,25 @@ impl Core {
     }
 
     pub fn on_socket_closed(&mut self, now: f64) {
+        self.on_socket_closed_code(now, None);
+    }
+
+    /// The socket closed, with the close code when the driver knows it. A
+    /// socket that was up for `SOCK_STABLE_MS` reconnects at once; one that
+    /// dropped sooner after its welcome, never opened, or was closed with
+    /// 1013 (`CLOSE_TRY_AGAIN_LATER`) is a failed connect and backs off
+    /// (`RECONNECT_BACKOFF_MS`, with jitter).
+    pub fn on_socket_closed_code(&mut self, now: f64, code: Option<u16>) {
         if matches!(self.sock, Sock::Down { abandoned: true, .. }) {
             return;
         }
         let was_up = matches!(self.sock, Sock::Up);
-        let attempt = if was_up { 0 } else { self.attempt + 1 };
+        let stable = was_up
+            && now - self.up_at >= SOCK_STABLE_MS
+            && code != Some(CLOSE_TRY_AGAIN_LATER);
+        let attempt = if stable { 0 } else { self.attempt + 1 };
         self.attempt = attempt;
-        let wait = RECONNECT_BACKOFF_MS[attempt.min(RECONNECT_BACKOFF_MS.len() - 1)];
+        let wait = self.backoff(attempt);
         self.sock = Sock::Down {
             retry_at: now + wait,
             abandoned: false,
@@ -1462,10 +1514,24 @@ impl Core {
 
     // ── Internals ──
 
+    /// The wait before reconnect attempt `attempt`: its step, stretched by
+    /// up to `RECONNECT_JITTER` at random (0 stays 0).
+    fn backoff(&mut self, attempt: usize) -> f64 {
+        let base = RECONNECT_BACKOFF_MS[attempt.min(RECONNECT_BACKOFF_MS.len() - 1)];
+        // xorshift64*: enough to spread engines apart, no dependency.
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        let r = (self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        base * (1.0 + RECONNECT_JITTER * r)
+    }
+
     fn welcome(&mut self, m: &Value, now: f64) {
         self.sock = Sock::Up;
         self.ever_up = true;
-        self.attempt = 0;
+        // The backoff starts over only once this socket has stayed up
+        // `SOCK_STABLE_MS` (tick): a welcome then a quick drop is a failed connect.
+        self.up_at = now;
         // A welcome ends any away hold: a resume is back in the seat, and
         // anything else means the seat is gone.
         self.away = None;
@@ -2407,3 +2473,10 @@ fn relay_frame(mid: u16, chunk: &[Vec<u8>]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+/// A random seed for the reconnect jitter (never 0: xorshift would stay 0).
+fn seed() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    u64::from_le_bytes(b) | 1
+}

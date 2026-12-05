@@ -71,7 +71,8 @@ enum Io {
     SockOpen(u64),
     SockText(u64, String),
     SockBinary(u64, Vec<u8>),
-    SockClosed(u64),
+    /// The socket ended: its epoch and the close code, when a close frame said one.
+    SockClosed(u64, Option<u16>),
     /// A `POST /v1/leave` ended (true: 2xx).
     LeavePosted(bool),
     PcSignal {
@@ -430,7 +431,7 @@ async fn actor(
                     Io::SockOpen(e) if e == sock_epoch => core.on_socket_open(t),
                     Io::SockText(e, s) if e == sock_epoch => core.on_text(&s, t),
                     Io::SockBinary(e, b) if e == sock_epoch => core.on_binary(&b, t),
-                    Io::SockClosed(e) if e == sock_epoch => { sock_out = None; core.on_socket_closed(t); }
+                    Io::SockClosed(e, code) if e == sock_epoch => { sock_out = None; core.on_socket_closed_code(t, code); }
                     Io::LeavePosted(ok) => core.on_leave_posted(ok),
                     Io::PcSignal { mid, path, gen, signal } => core.on_pc_signal(mid, path, gen, signal),
                     Io::PcOpen { mid, path, gen } => core.on_pc_open(mid, path, gen, t),
@@ -768,7 +769,7 @@ async fn socket(
     )
     .await;
     let Ok(Ok((ws, _))) = conn else {
-        let _ = io.send(Io::SockClosed(epoch)).await;
+        let _ = io.send(Io::SockClosed(epoch, None)).await;
         return;
     };
     let (mut sink, mut stream) = ws.split();
@@ -782,16 +783,18 @@ async fn socket(
             let sent = match m {
                 Message::Text(t) => io.send(Io::SockText(epoch, t.to_string())).await,
                 Message::Binary(b) => io.send(Io::SockBinary(epoch, b.to_vec())).await,
-                Message::Close(_) => break,
+                // The close code decides the backoff (1013: try again later).
+                Message::Close(f) => return f.map(|f| u16::from(f.code)),
                 _ => Ok(()),
             };
             if sent.is_err() {
                 break;
             }
         }
+        None
     };
-    tokio::select! { _ = writer => {}, _ = reader => {} }
-    let _ = io.send(Io::SockClosed(epoch)).await;
+    let code = tokio::select! { _ = writer => None, c = reader => c };
+    let _ = io.send(Io::SockClosed(epoch, code)).await;
 }
 
 enum PcEv {
@@ -1245,12 +1248,61 @@ mod tests {
         assert_eq!(h1["t"], "hello");
         assert_eq!(h2["t"], "hello");
         assert_eq!(h2["fresh"], false, "{h2}");
-        // At once: the first retry after a socket that was up has no backoff.
+        // Soon: up only 300 ms, so a failed connect (SOCK_STABLE_MS): the first backoff step, 250-375 ms.
         assert!(gap < Duration::from_millis(1000), "{gap:?}");
         let onlines = ev.iter().filter(|e| matches!(e, crate::core::Event::Online { resumed: true, .. })).count();
         assert!(onlines >= 2, "{ev:?}");
         assert!(ev.iter().any(|e| matches!(e, crate::core::Event::Offline)), "{ev:?}");
         assert!(!ev.iter().any(|e| matches!(e, crate::core::Event::RoomClosed { .. })), "{ev:?}");
+    }
+
+    /// An edge close with 1013 ("Service overloaded; retry later", staging
+    /// 2026-12-05) reaches the core with its code: the engine backs off
+    /// (RECONNECT_BACKOFF_MS[1] and up) instead of reconnecting at once into
+    /// the overloaded object.
+    #[test]
+    fn a_server_close_1013_backs_off_before_reconnecting() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_l.local_addr().unwrap();
+        std_l.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            rt().block_on(async move {
+                let l = tokio::net::TcpListener::from_std(std_l).unwrap();
+                let (s, _) = tokio::time::timeout(Duration::from_secs(3), l.accept()).await.expect("no connect").unwrap();
+                let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                // Wait for the hello, welcome, then close 1013 at once.
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(3), ws.next()).await.expect("no hello") {
+                        Some(Ok(Message::Text(t))) if t.as_str() != "ping" => break,
+                        Some(Ok(_)) => continue,
+                        other => panic!("socket ended before hello: {other:?}"),
+                    }
+                }
+                let w = serde_json::json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": []});
+                ws.send(Message::text(w.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                ws.send(Message::Close(Some(CloseFrame { code: CloseCode::from(1013), reason: "Service overloaded; retry later.".into() })))
+                    .await
+                    .unwrap();
+                let closed = Instant::now();
+                let (_s2, _) = tokio::time::timeout(Duration::from_secs(3), l.accept()).await.expect("no reconnect").unwrap();
+                closed.elapsed()
+            })
+        });
+        let eng = super::Engine::start(crate::core::Config {
+            edge: format!("http://{addr}"),
+            key: "pk".into(),
+            conn: "dddddddddddddddddddddddd".into(),
+            client: "test".into(),
+            no_webrtc: true,
+            ..Default::default()
+        });
+        let gap = server.join().unwrap();
+        drop(eng);
+        assert!(gap >= Duration::from_millis(240), "reconnected {gap:?} after a 1013");
+        assert!(gap < Duration::from_millis(1500), "{gap:?}");
     }
 
     #[test]

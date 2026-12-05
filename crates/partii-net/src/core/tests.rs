@@ -27,6 +27,13 @@ fn online(c: &mut Core, relay: &str) {
         0.0,
     );
     c.drain();
+    established(c);
+}
+
+/// An established session: its socket has been up for `SOCK_STABLE_MS`, so a
+/// drop is a dropped socket (reconnect at once), not a failed connect.
+fn established(c: &mut Core) {
+    c.up_at = -SOCK_STABLE_MS;
 }
 
 fn room(you: u16, mids: &[u16]) -> Value {
@@ -143,6 +150,7 @@ fn online_keep(c: &mut Core) {
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#,
         0.0,
     );
+    established(c);
 }
 
 #[test]
@@ -381,7 +389,7 @@ fn a_dropped_socket_reconnects_and_resumes_the_room() {
     c.on_socket_closed(120.0);
     c.tick(200.0);
     assert!(c.drain().is_empty(), "second retry waits");
-    c.tick(400.0);
+    c.tick(retry_at(&c));
     assert!(matches!(c.drain()[..], [Action::Connect { .. }]));
     c.on_socket_open(0.0);
     c.drain();
@@ -2726,9 +2734,11 @@ fn a_socket_stuck_connecting_is_given_up_and_retried_with_backoff() {
     c.tick(gave_up);
     assert_eq!(connects(&c.drain()), 0, "a failed connect backs off");
     assert!(matches!(c.sock, Sock::Down { abandoned: true, .. }));
-    c.tick(gave_up + RECONNECT_BACKOFF_MS[1] - 10.0);
+    let at = retry_at(&c);
+    assert!((RECONNECT_BACKOFF_MS[1]..=RECONNECT_BACKOFF_MS[1] * (1.0 + RECONNECT_JITTER)).contains(&(at - gave_up)));
+    c.tick(at - 10.0);
     assert!(c.drain().is_empty());
-    c.tick(gave_up + RECONNECT_BACKOFF_MS[1]);
+    c.tick(at);
     assert_eq!(connects(&c.drain()), 1, "a new attempt per the backoff");
     // The new socket opens and the session resumes.
     c.on_socket_open(gave_up + 300.0);
@@ -2754,7 +2764,7 @@ fn a_late_open_or_close_from_an_abandoned_socket_is_ignored() {
     assert_eq!(c.attempt, attempt, "a late close does not back off again");
     assert!(matches!(c.sock, Sock::Down { abandoned: true, .. }));
     // The backoff still runs and the next socket works as usual.
-    c.tick(t + RECONNECT_BACKOFF_MS[attempt]);
+    c.tick(retry_at(&c));
     assert_eq!(connects(&c.drain()), 1);
     c.on_socket_open(t + 300.0);
     assert!(texts(&c.drain()).iter().any(|t| t["t"] == "hello"));
@@ -2860,6 +2870,7 @@ fn leave_host(ack: bool) -> Core {
         json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": []})
     };
     c.on_text(&w.to_string(), 0.0);
+    established(&mut c);
     let id = c.create("g", Some(4), "game", "H", Value::Null);
     c.on_text(&json!({"t": "ok", "id": id, "room": room(1, &[1, 2])}).to_string(), 0.0);
     c.drain();
@@ -3141,4 +3152,131 @@ fn leave_acked_or_posted_is_always_over_inside_the_bound() {
         assert!(t - 1_000.0 <= LEAVE_MAX_MS, "over in {} ms", t - 1_000.0);
         assert_eq!(c.leave_landed(), Some(answer == Some(true)));
     }
+}
+
+// ── Reconnect backoff: a socket counts as up only once it has stayed up ──
+
+/// When the core will next connect (its socket is down).
+fn retry_at(c: &Core) -> f64 {
+    match c.sock {
+        Sock::Down { retry_at, .. } => retry_at,
+        _ => panic!("socket not down"),
+    }
+}
+
+fn welcome_at(c: &mut Core, t: f64) {
+    c.on_socket_open(t);
+    c.on_text(r#"{"t":"welcome","resumed":true,"relay":"ws","ice_servers":[]}"#, t);
+    c.drain();
+}
+
+#[test]
+fn a_socket_that_drops_soon_after_its_welcome_is_a_failed_connect() {
+    // Staging 2026-12-05: an overloaded session object welcomed, then dropped
+    // the socket again; reconnecting at once each time only fed its queue.
+    let mut c = core(true);
+    online(&mut c, "ws");
+    c.tick(SOCK_STABLE_MS);
+    c.on_text(r#"{"t":"pong"}"#, SOCK_STABLE_MS);
+    c.on_socket_closed(SOCK_STABLE_MS);
+    assert_eq!(retry_at(&c), SOCK_STABLE_MS, "a socket up for SOCK_STABLE_MS reconnects at once");
+    c.tick(SOCK_STABLE_MS);
+    assert_eq!(connects(&c.drain()), 1);
+    let mut t = SOCK_STABLE_MS;
+    let mut waits = vec![];
+    for _ in 0..6 {
+        welcome_at(&mut c, t + 10.0);
+        // Up, but for less than SOCK_STABLE_MS: still a failed connect.
+        let down = t + 10.0 + SOCK_STABLE_MS - 50.0;
+        c.on_socket_closed(down);
+        let w = retry_at(&c) - down;
+        waits.push(w);
+        t = retry_at(&c);
+        c.tick(t);
+        assert_eq!(connects(&c.drain()), 1);
+    }
+    for (i, w) in waits.iter().enumerate() {
+        let base = RECONNECT_BACKOFF_MS[(i + 1).min(RECONNECT_BACKOFF_MS.len() - 1)];
+        assert!((base..=base * (1.0 + RECONNECT_JITTER)).contains(w), "wait {i}: {w} for step {base} ({waits:?})");
+    }
+    // Up for SOCK_STABLE_MS (ticking, hearing pongs): the next drop starts over, at once.
+    welcome_at(&mut c, t + 10.0);
+    let mut now = t + 10.0;
+    while now < t + 10.0 + SOCK_STABLE_MS {
+        now += 100.0;
+        c.tick(now);
+        c.on_text(r#"{"t":"pong"}"#, now);
+    }
+    c.on_socket_closed(now);
+    assert_eq!(retry_at(&c), now);
+}
+
+#[test]
+fn a_1013_close_backs_off_however_long_the_socket_was_up() {
+    let mut c = core(true);
+    online(&mut c, "ws");
+    c.tick(SOCK_STABLE_MS);
+    c.on_socket_closed_code(SOCK_STABLE_MS, Some(CLOSE_TRY_AGAIN_LATER));
+    let w = retry_at(&c) - SOCK_STABLE_MS;
+    assert!((RECONNECT_BACKOFF_MS[1]..=RECONNECT_BACKOFF_MS[1] * (1.0 + RECONNECT_JITTER)).contains(&w), "{w}");
+    c.tick(SOCK_STABLE_MS);
+    assert_eq!(connects(&c.drain()), 0, "not at once");
+    // Another 1013 right after its welcome: the backoff keeps growing.
+    let t = retry_at(&c);
+    c.tick(t);
+    assert_eq!(connects(&c.drain()), 1);
+    welcome_at(&mut c, t + 5.0);
+    c.on_socket_closed_code(t + 100.0, Some(CLOSE_TRY_AGAIN_LATER));
+    let w2 = retry_at(&c) - (t + 100.0);
+    assert!(w2 >= RECONNECT_BACKOFF_MS[2], "{w2}");
+    // Any other close code after a stable socket is the usual immediate retry.
+    let mut d = core(true);
+    online(&mut d, "ws");
+    d.tick(SOCK_STABLE_MS);
+    d.on_socket_closed_code(SOCK_STABLE_MS, Some(1006));
+    assert_eq!(retry_at(&d), SOCK_STABLE_MS);
+}
+
+#[test]
+fn reconnect_waits_are_jittered_so_engines_dropped_together_spread_out() {
+    let mut waits = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let mut c = core(true);
+        c.tick(0.0);
+        c.drain();
+        c.on_socket_closed(0.0); // never opened: attempt 1
+        let w = retry_at(&c);
+        assert!((RECONNECT_BACKOFF_MS[1]..=RECONNECT_BACKOFF_MS[1] * (1.0 + RECONNECT_JITTER)).contains(&w));
+        waits.insert(w.to_bits());
+    }
+    assert!(waits.len() > 10, "20 engines, {} distinct waits", waits.len());
+}
+
+#[test]
+fn an_engine_stall_is_not_a_dead_socket() {
+    // A tab whose main thread stalled for 5 s: the socket's frames are still
+    // queued for it. Its first tick back must not drop the socket unread
+    // (each such drop was another socket on the conn); a socket that then
+    // stays silent is dropped as usual.
+    let mut c = core(true);
+    online(&mut c, "ws");
+    let mut t = 0.0;
+    while t < 2_000.0 {
+        t += 16.0;
+        c.tick(t);
+        c.on_text(r#"{"t":"pong"}"#, t);
+    }
+    c.drain();
+    t += 5_000.0;
+    c.tick(t);
+    assert!(c.online(), "still up after the engine's own stall");
+    assert_eq!(connects(&c.drain()), 0);
+    // A frame read now keeps it up; silence from here is a dead socket.
+    c.on_text(r#"{"t":"pong"}"#, t + 1.0);
+    let quiet = t + 1.0;
+    while t < quiet + SOCK_DEAD_MS + 100.0 {
+        t += 16.0;
+        c.tick(t);
+    }
+    assert!(!c.online(), "a socket silent while the engine ticks is dead");
 }
