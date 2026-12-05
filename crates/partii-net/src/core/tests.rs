@@ -3280,3 +3280,70 @@ fn an_engine_stall_is_not_a_dead_socket() {
     }
     assert!(!c.online(), "a socket silent while the engine ticks is dead");
 }
+
+// ── A WebRTC path that can never open is not rebuilt forever ──
+
+/// Starts of `path` to member 2 between `from` and `to` (every attempt times out), with TURN
+/// opened at `turn_open_at` if given.
+fn path_starts(path: PathId, turn_open_at: Option<f64>, to: f64) -> Vec<f64> {
+    let mut c = core(false);
+    online(&mut c, "turn");
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    c.drain();
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(1, &[1, 2])}).to_string(), 0.0);
+    c.tick(1.0);
+    c.drain();
+    // The first attempt went at 1 ms (drained above).
+    let mut starts = vec![1.0];
+    let mut turn_gen = 1;
+    let mut t = 1.0;
+    while t < to {
+        t += 250.0;
+        c.on_text("pong", t);
+        c.tick(t);
+        if let Some(at) = turn_open_at {
+            if t >= at && c.peers[&2].pcs.get(&PathId::Turn).map(|p| p.phase) != Some(PcPhase::Open) {
+                c.on_pc_open(2, PathId::Turn, turn_gen, t);
+            }
+        }
+        for a in c.drain() {
+            if let Action::CreatePc { path: p, gen, .. } = a {
+                if p == path {
+                    starts.push(t);
+                }
+                if p == PathId::Turn {
+                    turn_gen = gen;
+                }
+            }
+        }
+    }
+    starts
+}
+
+#[test]
+fn a_direct_path_that_never_opens_backs_off_to_minutes_while_turn_carries_play() {
+    // Staging 2026-12-05 (strict NAT): TURN open, the direct path failed and
+    // was rebuilt every ~15 s per link for as long as the room lasted.
+    let starts = path_starts(PathId::Direct, Some(2_000.0), 30.0 * 60_000.0);
+    let gaps: Vec<f64> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+    // Each gap is the open timeout plus the wait: 30 s, 60 s, then 5 min.
+    let waits: Vec<f64> = gaps.iter().map(|g| g - PC_OPEN_TIMEOUT_MS).collect();
+    assert!(waits.len() >= 4, "{waits:?}");
+    for (w, want) in waits.iter().zip(PC_RETRY_SLOW_MS.iter().chain(std::iter::repeat(&300_000.0))) {
+        assert!((w - want).abs() <= 500.0, "waits {waits:?}");
+    }
+    // 30 minutes: a handful of attempts, not ~120.
+    assert!(starts.len() <= 10, "{} attempts in 30 min", starts.len());
+}
+
+#[test]
+fn a_path_that_never_opens_with_nothing_else_open_slows_down_after_the_fast_schedule() {
+    let starts = path_starts(PathId::Direct, None, 20.0 * 60_000.0);
+    let waits: Vec<f64> = starts.windows(2).map(|w| w[1] - w[0] - PC_OPEN_TIMEOUT_MS).collect();
+    let want: Vec<f64> = PC_RETRY_MS.iter().chain(PC_RETRY_SLOW_MS.iter()).copied().collect();
+    for (i, w) in waits.iter().enumerate() {
+        let target = want[i.min(want.len() - 1)];
+        assert!((w - target).abs() <= 500.0, "wait {i}: {waits:?}");
+    }
+    assert!(starts.len() <= 15, "{} attempts in 20 min", starts.len());
+}

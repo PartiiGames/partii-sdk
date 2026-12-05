@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `partii-net` (web): **no more leaked peer connections.** Every handler on a peer connection, its data channel and the session socket was `forget()`-ed, and the connection-state handler captured its own pc, so no closed RTCPeerConnection was ever collected (staging 2026-12-05, strict NAT: the host made 48 in 6 min, closed 45, collected 0). Handlers now live with their pc (or socket); closing one detaches them, closes the channel and the pc, then frees them. The state handler reads the pc from the event. A pc rebuilt without a close first lets the old one go too.
+- `partii-net`: **a WebRTC path that can't open is no longer rebuilt every ~15 s forever.** While another WebRTC path of the same link is open (TURN carrying play while the direct path fails), a failed path waits 30 s, then 60 s, then every 5 min (`PC_RETRY_SLOW_MS`). With nothing else open it keeps the fast schedule (1, 2, 4, 8, 10 s) five times, then goes to the same slow one. A path that was open and dropped still gets the 60 s short leash, and a resume still retries at once.
+
 - `partii-net`: **reconnects back off from an overloaded edge.** Staging 2026-12-05: a session object closed its socket with 1013 ("Service overloaded; retry later") and refused reconnects ("Too many requests queued"); engines that reconnected at once each time only fed its queue.
   - A socket now counts as up (the backoff starts over) only once it has stayed up `SOCK_STABLE_MS` (3 s) after its welcome. One that drops sooner, or any close with code 1013 (`CLOSE_TRY_AGAIN_LATER`), is a failed connect and waits its step of `[0, 250, 500, 1000, 2000, 4000]` ms.
   - Each wait is stretched by up to 50% at random, so engines dropped together don't return in lockstep.

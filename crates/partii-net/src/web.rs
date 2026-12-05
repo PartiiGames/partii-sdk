@@ -16,10 +16,17 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    BinaryType, MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent,
+    BinaryType, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent,
     RtcDataChannelInit, RtcIceCandidateInit, RtcIceTransportPolicy, RtcPeerConnection,
     RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, WebSocket,
 };
+
+/// A JS event handler this engine set. Kept (never `forget()`), so that once
+/// its object is let go (`drop_pc`, `drop_socket`) the handler is detached
+/// and freed, and with it everything it captured: a forgotten handler that
+/// captured its peer connection kept every closed one alive (staging
+/// 2026-12-05: 48 made in 6 min, 45 closed, 0 collected).
+type Handler = Closure<dyn FnMut(JsValue)>;
 
 struct Pc {
     gen: u32,
@@ -27,11 +34,32 @@ struct Pc {
     dc: Option<RtcDataChannel>,
     remote_set: bool,
     pending: Vec<Value>,
+    /// The pc's and its channel's handlers (freed in `drop_pc`).
+    handlers: Vec<Handler>,
+}
+
+/// Let a peer connection go: detach every handler on it and its channel,
+/// close both, then free the handlers (and what they captured). A handler
+/// running right now (a state change that led here) is freed once it returns.
+fn drop_pc(p: Pc) {
+    p.pc.set_onicecandidate(None);
+    p.pc.set_onconnectionstatechange(None);
+    p.pc.set_ondatachannel(None);
+    if let Some(dc) = &p.dc {
+        dc.set_onopen(None);
+        dc.set_onmessage(None);
+        dc.set_onclose(None);
+        dc.close();
+    }
+    p.pc.close();
+    drop(p.handlers);
 }
 
 struct Inner {
     core: Core,
     ws: Option<WebSocket>,
+    /// The socket's handlers (freed with it in `drop_socket`).
+    ws_handlers: Vec<Handler>,
     ws_epoch: u32,
     pcs: HashMap<(u16, PathId), Pc>,
     events: Vec<Event>,
@@ -93,8 +121,9 @@ fn perform(sh: &Shared) {
                     signal,
                 } => pc_signal(sh, mid, path, gen, signal),
                 Action::ClosePc { mid, path } => {
-                    if let Some(p) = sh.borrow_mut().pcs.remove(&(mid, path)) {
-                        p.pc.close();
+                    let p = sh.borrow_mut().pcs.remove(&(mid, path));
+                    if let Some(p) = p {
+                        drop_pc(p);
                     }
                 }
                 Action::PcSend { mid, path, bytes } => {
@@ -166,28 +195,32 @@ fn post_leave(sh: &Shared, url: String, body: String) {
 
 /// Let a socket go at once: its handlers are detached first, so nothing it
 /// does later (a close handshake that never finishes, a late error) reaches
-/// the engine, and it is never counted as the conn's socket again. The close
-/// is only a courtesy to the edge, which closes older sockets of a conn
-/// itself when a newer one arrives.
-fn drop_socket(ws: WebSocket) {
+/// the engine, and it is never counted as the conn's socket again; then the
+/// handlers are freed. The close is only a courtesy to the edge, which
+/// closes older sockets of a conn itself when a newer one arrives.
+fn drop_socket(ws: WebSocket, handlers: Vec<Handler>) {
     ws.set_onopen(None);
     ws.set_onmessage(None);
     ws.set_onclose(None);
     ws.set_onerror(None);
     let _ = ws.close();
+    drop(handlers);
+}
+
+/// Take the current socket and its handlers out of the engine.
+fn take_socket(sh: &Shared) -> Option<(WebSocket, Vec<Handler>)> {
+    let mut i = sh.borrow_mut();
+    let h = std::mem::take(&mut i.ws_handlers);
+    i.ws.take().map(|ws| (ws, h))
 }
 
 /// The current socket failed or closed (`code` when a close said one): it
 /// is let go and the core hears it once. Later events from it are dropped
 /// by epoch.
 fn socket_down(sh: &Shared, code: Option<u16>) {
-    let old = {
-        let mut i = sh.borrow_mut();
-        i.ws_epoch += 1;
-        i.ws.take()
-    };
-    if let Some(ws) = old {
-        drop_socket(ws);
+    sh.borrow_mut().ws_epoch += 1;
+    if let Some((ws, h)) = take_socket(sh) {
+        drop_socket(ws, h);
     }
     sh.borrow_mut().core.on_socket_closed_code(now(), code);
     perform(sh);
@@ -196,9 +229,8 @@ fn socket_down(sh: &Shared, code: Option<u16>) {
 fn connect(sh: &Shared, url: String) {
     // One live socket per conn: the old one goes before the new one opens,
     // whatever state its close is in.
-    let old = sh.borrow_mut().ws.take();
-    if let Some(old) = old {
-        drop_socket(old);
+    if let Some((ws, h)) = take_socket(sh) {
+        drop_socket(ws, h);
     }
     let Ok(ws) = WebSocket::new(&url) else {
         sh.borrow_mut().core.on_socket_closed(now());
@@ -211,24 +243,27 @@ fn connect(sh: &Shared, url: String) {
         i.ws_epoch
     };
     let live = move |sh: &Shared| sh.borrow().ws_epoch == epoch;
+    let mut handlers: Vec<Handler> = Vec::new();
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut()>::new(move || {
+        let f = Handler::new(move |_e: JsValue| {
             if live(&s) {
                 s.borrow_mut().core.on_socket_open(now());
                 perform(&s);
             }
         });
         ws.set_onopen(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
+        let f = Handler::new(move |e: JsValue| {
             if !live(&s) {
                 return;
             }
-            let d = e.data();
+            let Ok(d) = Reflect::get(&e, &"data".into()) else {
+                return;
+            };
             if let Some(t) = d.as_string() {
                 s.borrow_mut().core.on_text(&t, now());
             } else if let Ok(buf) = d.dyn_into::<js_sys::ArrayBuffer>() {
@@ -239,22 +274,22 @@ fn connect(sh: &Shared, url: String) {
             perform(&s);
         });
         ws.set_onmessage(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
+        let f = Handler::new(move |e: JsValue| {
             if live(&s) {
                 // The close code (1013: try again later) decides the backoff.
-                let code = e
-                    .dyn_ref::<web_sys::CloseEvent>()
-                    .map(|c| c.code())
-                    .or_else(|| Reflect::get(&e, &"code".into()).ok().and_then(|v| v.as_f64()).map(|c| c as u16));
+                let code = Reflect::get(&e, &"code".into())
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .map(|c| c as u16);
                 socket_down(&s, code);
             }
         });
         ws.set_onclose(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     {
         // A failed handshake (refused, 5xx, DNS) is an error and, in
@@ -262,15 +297,17 @@ fn connect(sh: &Shared, url: String) {
         // failed upgrade) fire only the error: the error alone counts as the
         // close, so the engine always backs off and retries.
         let s = sh.clone();
-        let f = Closure::<dyn FnMut(JsValue)>::new(move |_e: JsValue| {
+        let f = Handler::new(move |_e: JsValue| {
             if live(&s) {
                 socket_down(&s, None);
             }
         });
         ws.set_onerror(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
-    sh.borrow_mut().ws = Some(ws);
+    let mut i = sh.borrow_mut();
+    i.ws = Some(ws);
+    i.ws_handlers = handlers;
 }
 
 fn rtc_config(ice: &[IceServer], relay_only: bool) -> RtcConfiguration {
@@ -298,22 +335,28 @@ fn rtc_config(ice: &[IceServer], relay_only: bool) -> RtcConfiguration {
     cfg
 }
 
-fn wire_channel(sh: &Shared, mid: u16, path: PathId, gen: u32, dc: &RtcDataChannel) {
+/// Wire a data channel's events to the core; the handlers are returned for
+/// the pc entry to keep (and free in `drop_pc`).
+fn wire_channel(sh: &Shared, mid: u16, path: PathId, gen: u32, dc: &RtcDataChannel) -> Vec<Handler> {
     dc.set_binary_type(web_sys::RtcDataChannelType::Arraybuffer);
+    let mut handlers = Vec::new();
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut()>::new(move || {
+        let f = Handler::new(move |_e: JsValue| {
             s.borrow_mut().core.on_pc_open(mid, path, gen, now());
             perform(&s);
             read_candidates(&s, mid, path, gen);
         });
         dc.set_onopen(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-            if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+        let f = Handler::new(move |e: JsValue| {
+            let Ok(d) = Reflect::get(&e, &"data".into()) else {
+                return;
+            };
+            if let Ok(buf) = d.dyn_into::<js_sys::ArrayBuffer>() {
                 s.borrow_mut()
                     .core
                     .on_pc_data(mid, path, &Uint8Array::new(&buf).to_vec(), now());
@@ -321,17 +364,18 @@ fn wire_channel(sh: &Shared, mid: u16, path: PathId, gen: u32, dc: &RtcDataChann
             }
         });
         dc.set_onmessage(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut()>::new(move || {
+        let f = Handler::new(move |_e: JsValue| {
             s.borrow_mut().core.on_pc_closed(mid, path, gen, now());
             perform(&s);
         });
         dc.set_onclose(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
+    handlers
 }
 
 /// The selected ICE candidate pair's local and remote types, from an
@@ -409,37 +453,44 @@ fn create_pc(
         sh.borrow_mut().core.on_pc_closed(mid, path, gen, now());
         return;
     };
+    let mut handlers: Vec<Handler> = Vec::new();
     {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut(RtcPeerConnectionIceEvent)>::new(
-            move |e: RtcPeerConnectionIceEvent| {
-                if let Some(c) = e.candidate() {
-                    let cand = json!({"candidate": c.candidate(), "sdpMid": c.sdp_mid(), "sdpMLineIndex": c.sdp_m_line_index()});
-                    s.borrow_mut().core.on_pc_signal(
-                        mid,
-                        path,
-                        gen,
-                        json!({"type": "cand", "cand": cand}),
-                    );
-                    perform(&s);
-                }
-            },
-        );
+        let f = Handler::new(move |e: JsValue| {
+            let e: RtcPeerConnectionIceEvent = e.unchecked_into();
+            if let Some(c) = e.candidate() {
+                let cand = json!({"candidate": c.candidate(), "sdpMid": c.sdp_mid(), "sdpMLineIndex": c.sdp_m_line_index()});
+                s.borrow_mut().core.on_pc_signal(
+                    mid,
+                    path,
+                    gen,
+                    json!({"type": "cand", "cand": cand}),
+                );
+                perform(&s);
+            }
+        });
         pc.set_onicecandidate(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     {
+        // The pc is read from the event's target, not captured: a handler
+        // holding its own pc kept it alive.
         let s = sh.clone();
-        let pcc = pc.clone();
-        let f = Closure::<dyn FnMut()>::new(move || {
+        let f = Handler::new(move |e: JsValue| {
             use web_sys::RtcPeerConnectionState as St;
-            if matches!(pcc.connection_state(), St::Failed | St::Closed) {
+            let Ok(t) = Reflect::get(&e, &"target".into()) else {
+                return;
+            };
+            let Ok(pc) = t.dyn_into::<RtcPeerConnection>() else {
+                return;
+            };
+            if matches!(pc.connection_state(), St::Failed | St::Closed) {
                 s.borrow_mut().core.on_pc_closed(mid, path, gen, now());
                 perform(&s);
             }
         });
         pc.set_onconnectionstatechange(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
     let mut dc = None;
     if offerer {
@@ -447,15 +498,33 @@ fn create_pc(
         init.set_ordered(false);
         init.set_max_retransmits(0);
         let ch = pc.create_data_channel_with_data_channel_dict("d", &init);
-        wire_channel(sh, mid, path, gen, &ch);
+        handlers.extend(wire_channel(sh, mid, path, gen, &ch));
         dc = Some(ch);
     } else {
         let s = sh.clone();
-        let f = Closure::<dyn FnMut(RtcDataChannelEvent)>::new(move |e: RtcDataChannelEvent| {
+        let f = Handler::new(move |e: JsValue| {
+            let e: RtcDataChannelEvent = e.unchecked_into();
             let ch = e.channel();
-            wire_channel(&s, mid, path, gen, &ch);
-            if let Some(p) = s.borrow_mut().pcs.get_mut(&(mid, path)) {
-                p.dc = Some(ch.clone());
+            let hs = wire_channel(&s, mid, path, gen, &ch);
+            let kept = {
+                let mut i = s.borrow_mut();
+                match i.pcs.get_mut(&(mid, path)) {
+                    Some(p) if p.gen == gen => {
+                        p.dc = Some(ch.clone());
+                        p.handlers.extend(hs);
+                        None
+                    }
+                    _ => Some(hs),
+                }
+            };
+            if let Some(hs) = kept {
+                // Its pc is gone (or replaced): let the channel go too.
+                ch.set_onopen(None);
+                ch.set_onmessage(None);
+                ch.set_onclose(None);
+                ch.close();
+                drop(hs);
+                return;
             }
             if ch.ready_state() == web_sys::RtcDataChannelState::Open {
                 s.borrow_mut().core.on_pc_open(mid, path, gen, now());
@@ -464,9 +533,9 @@ fn create_pc(
             }
         });
         pc.set_ondatachannel(Some(f.as_ref().unchecked_ref()));
-        f.forget();
+        handlers.push(f);
     }
-    sh.borrow_mut().pcs.insert(
+    let old = sh.borrow_mut().pcs.insert(
         (mid, path),
         Pc {
             gen,
@@ -474,8 +543,13 @@ fn create_pc(
             dc,
             remote_set: false,
             pending: Vec::new(),
+            handlers,
         },
     );
+    if let Some(old) = old {
+        // A path rebuilt without a ClosePc first: the old pc still goes.
+        drop_pc(old);
+    }
     if offerer {
         let s = sh.clone();
         spawn_local(async move {
@@ -607,6 +681,7 @@ impl Engine {
         let sh: Shared = Rc::new(RefCell::new(Inner {
             core: Core::new(cfg),
             ws: None,
+            ws_handlers: Vec::new(),
             ws_epoch: 0,
             pcs: HashMap::new(),
             events: Vec::new(),
@@ -638,7 +713,7 @@ impl Engine {
     /// the same `conn` (its resume keeps the seat). Nothing is sent and no
     /// more events arrive. Idempotent; dropping the engine does the same.
     pub fn close(&self) {
-        let (tick, ws, pcs) = {
+        let (tick, ws, ws_handlers, pcs) = {
             let mut i = self.sh.borrow_mut();
             if i.closed {
                 return;
@@ -646,7 +721,7 @@ impl Engine {
             i.closed = true;
             // Late events from the socket are dropped by epoch.
             i.ws_epoch += 1;
-            (i.tick.take(), i.ws.take(), std::mem::take(&mut i.pcs))
+            (i.tick.take(), i.ws.take(), std::mem::take(&mut i.ws_handlers), std::mem::take(&mut i.pcs))
         };
         // Nothing more will happen: a leave_wait still waiting hears false.
         let waiters = std::mem::take(&mut self.sh.borrow_mut().leave_waiters);
@@ -660,10 +735,10 @@ impl Engine {
         // cleared it can go.
         drop(tick);
         if let Some(ws) = ws {
-            drop_socket(ws);
+            drop_socket(ws, ws_handlers);
         }
         for (_, p) in pcs {
-            p.pc.close();
+            drop_pc(p);
         }
     }
 

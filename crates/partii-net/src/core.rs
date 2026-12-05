@@ -40,6 +40,13 @@ pub const SOCK_STABLE_MS: f64 = 3_000.0;
 /// retry later"): always a failed connect, however long the socket was up.
 pub const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 const PC_RETRY_MS: [f64; 5] = [1000.0, 2000.0, 4000.0, 8000.0, 10000.0];
+/// A WebRTC path that keeps failing is retried on this longer schedule (the
+/// last step repeating), so a path that can never open is not rebuilt every
+/// ~15 s for as long as the room lasts (staging 2026-12-05, strict NAT: the
+/// direct path failed every 15 s per link while TURN carried play). Used at
+/// once while another WebRTC path of the same link is open (play is fine
+/// without this one), and after `PC_RETRY_MS` runs out otherwise.
+const PC_RETRY_SLOW_MS: [f64; 3] = [30_000.0, 60_000.0, 300_000.0];
 /// A WebRTC path that has not opened by now is rebuilt. Opens take 1.5-5 s
 /// worldwide (relay-world, TURN over TLS included); a first attempt that
 /// stalls is better retried at 7 s than waited on for 12 (which also held
@@ -391,6 +398,8 @@ struct Pc {
     gen: u32,
     phase: PcPhase,
     failures: usize,
+    /// Failures while another WebRTC path of the link was open (`PC_RETRY_SLOW_MS`).
+    covered: usize,
     /// When this path last died after being open (see `PC_RECOVER_MS`).
     lost_at: Option<f64>,
     /// What the driver reported about the open connection (the selected ICE
@@ -1397,6 +1406,7 @@ impl Core {
         }
         pc.phase = PcPhase::Open;
         pc.failures = 0;
+        pc.covered = 0;
         pc.lost_at = None;
         p.link.set_open(path, true, now);
         self.flush_link(mid, now);
@@ -1406,6 +1416,11 @@ impl Core {
         let Some(p) = self.peers.get_mut(&mid) else {
             return;
         };
+        // Another WebRTC path of this link is open: play doesn't need this one soon.
+        let covered = p
+            .pcs
+            .iter()
+            .any(|(q, o)| *q != path && o.phase == PcPhase::Open);
         let Some(pc) = p.pcs.get_mut(&path) else {
             return;
         };
@@ -1422,7 +1437,15 @@ impl Core {
         let wait = if pc.lost_at.is_some_and(|t| now - t < PC_RECOVER_MS) {
             PC_RECOVER_RETRY_MS
         } else {
-            let w = PC_RETRY_MS[pc.failures.min(PC_RETRY_MS.len() - 1)];
+            let slow = |i: usize| PC_RETRY_SLOW_MS[i.min(PC_RETRY_SLOW_MS.len() - 1)];
+            let w = if covered {
+                pc.covered += 1;
+                slow(pc.covered - 1)
+            } else if pc.failures < PC_RETRY_MS.len() {
+                PC_RETRY_MS[pc.failures]
+            } else {
+                slow(pc.failures - PC_RETRY_MS.len())
+            };
             pc.failures += 1;
             w
         };
@@ -1787,6 +1810,7 @@ impl Core {
                         gen: 0,
                         phase: PcPhase::Waiting { retry_at: now },
                         failures: 0,
+                        covered: 0,
                         lost_at: None,
                         info: None,
                     },
@@ -1910,6 +1934,8 @@ impl Core {
             }
             if offerer {
                 pc.phase = PcPhase::Waiting { retry_at: now };
+                // `covered` stays: a path another one covers stays on the
+                // slow schedule across socket resumes.
                 pc.failures = 0;
             } else {
                 ask.push(*path);
@@ -1935,6 +1961,7 @@ impl Core {
             gen: 0,
             phase: PcPhase::Waiting { retry_at: now },
             failures: 0,
+            covered: 0,
             lost_at: None,
             info: None,
         });
