@@ -55,5 +55,5 @@ web-sys = { version = "0.3", features = [
   "RtcPeerConnection", "RtcConfiguration", "RtcIceTransportPolicy", "RtcDataChannel", "RtcDataChannelInit",
   "RtcDataChannelEvent", "RtcDataChannelState", "RtcDataChannelType", "RtcSessionDescriptionInit", "RtcSdpType",
   "RtcIceCandidate", "RtcIceCandidateInit", "RtcPeerConnectionIceEvent", "RtcPeerConnectionState",
-  "RequestInit", "Response",
+  "RequestInit", "Response", "console",
 ] }

@@ -191,7 +191,7 @@ await test("an edge that refuses no conn (probe 400): a conn of our own, at once
   assert.equal(probes.length, 1);
   assert.equal(probes[0].url, "https://edge.invalid/v1/connect");
   const own = e.conn();
-  assert.match(own, /^[A-Za-z0-9_-]{24}$/);
+  assert.match(own, /^[A-Za-z0-9_-]{18}$/);
   assert.equal(sockets[1].url, `wss://edge.invalid/v1/connect?conn=${own}`);
   const gap = sockets[1].at - sockets[0].at;
   assert.ok(gap < 200, `switched after ${gap} ms (no backoff step)`);

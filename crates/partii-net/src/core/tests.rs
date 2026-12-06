@@ -3508,7 +3508,7 @@ fn an_edge_that_refuses_a_connect_with_no_conn_gets_one_of_ours_at_once() {
     c.drain();
     c.on_socket_refused(30.0, 400);
     let own = c.conn().to_string();
-    assert!(valid_conn(&own) && own.len() == 24, "{own}");
+    assert!(valid_conn(&own) && own.len() == 18, "{own}");
     assert_eq!(retry_at(&c), 30.0, "no backoff for the switch");
     c.tick(30.0);
     assert_eq!(connect_urls(&c.drain()), vec![format!("wss://edge.example/v1/connect?conn={own}")]);

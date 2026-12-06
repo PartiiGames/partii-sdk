@@ -258,7 +258,13 @@ fn probe_mint(sh: &Shared) {
         if s.borrow().closed || status != 400 {
             return;
         }
+        let had = !s.borrow().core.conn().is_empty();
         s.borrow_mut().core.on_mint_refused(now());
+        if !had && !s.borrow().core.conn().is_empty() {
+            web_sys::console::warn_1(&JsValue::from_str(
+                "partii: the edge doesn't mint conns (400 to a connect with no conn); using one of our own for this session",
+            ));
+        }
         perform(&s);
     });
 }

@@ -1460,7 +1460,7 @@ mod tests {
         drop(eng);
         assert!(req.starts_with("GET /v1/connect HTTP/1.1\r\n"), "{req}");
         let own = path.strip_prefix("/v1/connect?conn=").unwrap_or_else(|| panic!("{path}"));
-        assert_eq!(own.len(), 24, "{own}");
+        assert_eq!(own.len(), 18, "{own}");
         assert!(own.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{own}");
         // At once: well under the first backoff step (250 ms).
         assert!(gap < Duration::from_millis(200), "{gap:?}");

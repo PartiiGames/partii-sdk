@@ -711,6 +711,8 @@ impl Core {
             return;
         }
         self.cfg.conn = new_conn_id();
+        // The web driver says it on the console (no `log` on wasm).
+        #[cfg(not(target_arch = "wasm32"))]
         log::warn!("partii: the edge doesn't mint conns (400 to a connect with no conn); using one of our own for this session");
         if let Sock::Down { retry_at, .. } = &mut self.sock {
             *retry_at = now;
@@ -2575,7 +2577,7 @@ fn valid_conn(c: &str) -> bool {
         && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// A fresh random conn of the engine's own (24 of `[A-Za-z0-9_-]`, 144
+/// A fresh random conn of the engine's own (18 of `[A-Za-z0-9_-]`, 108
 /// bits). Not needed against an edge that mints: leave `Config::conn` empty.
 pub fn new_conn_id() -> String {
     let mut b = [0u8; 18];
