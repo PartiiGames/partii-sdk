@@ -3419,8 +3419,9 @@ fn a_welcome_never_replaces_a_conn_the_engine_has() {
     c.tick(0.0);
     minted_welcome(&mut c, 0.0, false, MINTED);
     c.on_socket_closed(10.0);
-    c.tick(retry_at(&c));
-    minted_welcome(&mut c, retry_at(&c), true, &"f".repeat(64));
+    let t = retry_at(&c);
+    c.tick(t);
+    minted_welcome(&mut c, t, true, &"f".repeat(64));
     assert_eq!(c.conn(), MINTED);
     // The engine's own conn: a welcome's conn changes nothing.
     let mut d = core(true);
