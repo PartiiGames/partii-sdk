@@ -303,7 +303,7 @@ fn engine(path: &str) -> Engine {
     Engine::start(Config {
         edge,
         key,
-        conn: Engine::new_conn_id(),
+        // No conn: the edge mints the session id (a faster first connect).
         client: "net-probe/0.1".into(),
         no_webrtc: path == "ws",
         paths,

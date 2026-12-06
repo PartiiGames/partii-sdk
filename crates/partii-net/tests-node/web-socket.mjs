@@ -3,7 +3,9 @@
 //      counts as a close: the engine backs off and connects again;
 //   2. a close with 1013 right after the welcome backs off (no immediate reconnect);
 //   3. one live socket per conn: on every reconnect the old socket's handlers are detached and
-//      it is closed at once, so nothing it does later reaches the engine.
+//      it is closed at once, so nothing it does later reaches the engine;
+//   4. no conn in the config: the edge mints one. The first connect (and any connect before a
+//      welcome) goes with no conn; the welcome's conn is kept for every reconnect and `conn()`.
 // Run by scripts/node-web-test.sh (builds the wasm with wasm-bindgen --target nodejs).
 
 import assert from "node:assert/strict";
@@ -137,6 +139,35 @@ await test("one live socket per conn: a reconnect detaches and closes the old so
   assert.equal(live.length, 1, "exactly one socket with handlers");
   e.close();
   assert.ok(sockets[sockets.length - 1].onmessage == null, "close() lets the last one go too");
+});
+
+await test("no conn: connects without one until a welcome names it, then resumes on it", async () => {
+  const minted = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  script = ["open", "open", "open"];
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", no_webrtc: true }));
+  assert.equal(e.conn(), "");
+  await until(() => sockets[0]?.sent.length > 0, 1000, "hello");
+  assert.equal(sockets[0].url, "wss://edge.invalid/v1/connect");
+  // Dropped before the welcome: connect again, still with no conn.
+  sockets[0].fireClose(1006);
+  await until(() => sockets[1]?.sent.length > 0, 1500, "a second hello");
+  assert.equal(sockets[1].url, "wss://edge.invalid/v1/connect");
+  sockets[1].fireText(JSON.stringify({ ...JSON.parse(welcome), conn: minted }));
+  assert.equal(e.conn(), minted);
+  sockets[1].fireClose(4001, "nothing heard");
+  await until(() => sockets.length >= 3, 2000, "a resume");
+  assert.equal(sockets[2].url, `wss://edge.invalid/v1/connect?conn=${minted}`);
+  e.close();
+});
+
+await test("a conn of the engine's own is sent as before", async () => {
+  script = ["open"];
+  const own = "ownownownownownownownown";
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", conn: own, no_webrtc: true }));
+  assert.equal(e.conn(), own);
+  await until(() => sockets.length >= 1, 1000, "a connect");
+  assert.equal(sockets[0].url, `wss://edge.invalid/v1/connect?conn=${own}`);
+  e.close();
 });
 
 process.exit(failed ? 1 : 0);

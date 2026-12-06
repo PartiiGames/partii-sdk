@@ -158,7 +158,12 @@ pub struct Config {
     pub edge: String,
     /// Publishable key.
     pub key: String,
-    /// Random per launch; reused on reconnect to resume.
+    /// The session's id, reused on every reconnect to resume. Leave it empty
+    /// (the default; faster): the first connect then goes without one, the
+    /// edge mints it and the welcome says it ([`Core::conn`]), and the
+    /// engine keeps that one (PROTOCOL.md "Connecting"). One of your own
+    /// (16-64 of `[A-Za-z0-9_-]`, random per launch) is a new name the edge
+    /// checks worldwide first: about 650 ms more on the first connect.
     pub conn: String,
     /// Free-form client tag (`game/version platform`).
     pub client: String,
@@ -649,7 +654,19 @@ impl Core {
         } else {
             base.to_string()
         };
-        format!("{ws}/v1/connect?conn={}", self.cfg.conn)
+        if self.cfg.conn.is_empty() {
+            // No session yet: the edge mints one, and the welcome says it.
+            format!("{ws}/v1/connect")
+        } else {
+            format!("{ws}/v1/connect?conn={}", self.cfg.conn)
+        }
+    }
+
+    /// The session's id: the config's, or the one the edge minted (its first
+    /// welcome). Empty until then when the config left it empty. A fresh
+    /// engine started with it resumes this one's seat.
+    pub fn conn(&self) -> &str {
+        &self.cfg.conn
     }
 
     // ── Requests from the game ──
@@ -1550,6 +1567,14 @@ impl Core {
     }
 
     fn welcome(&mut self, m: &Value, now: f64) {
+        // A connect with no conn: the edge minted one. Keep it for every
+        // resume and the leave POST. Never replace one we have: a resume's
+        // welcome can't change the session.
+        if self.cfg.conn.is_empty() {
+            if let Some(c) = m["conn"].as_str().filter(|c| valid_conn(c)) {
+                self.cfg.conn = c.to_string();
+            }
+        }
         self.sock = Sock::Up;
         self.ever_up = true;
         // The backoff starts over only once this socket has stayed up
@@ -2500,6 +2525,13 @@ fn relay_frame(mid: u16, chunk: &[Vec<u8>]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests;
+
+/// A conn the edge may name in a welcome (PROTOCOL.md "Connecting"):
+/// 16-64 of `[A-Za-z0-9_-]`, so it goes into a URL as it is.
+fn valid_conn(c: &str) -> bool {
+    (16..=64).contains(&c.len())
+        && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// A random seed for the reconnect jitter (never 0: xorshift would stay 0).
 fn seed() -> u64 {

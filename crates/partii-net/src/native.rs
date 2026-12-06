@@ -139,7 +139,8 @@ impl Engine {
         }
     }
 
-    /// A fresh random connection id (one per launch).
+    /// A fresh random connection id (one per launch). Not needed: an empty
+    /// `conn` lets the edge mint one, which connects about 650 ms faster.
     pub fn new_conn_id() -> String {
         let mut b = [0u8; 18];
         getrandom::fill(&mut b).expect("random");
@@ -1303,6 +1304,84 @@ mod tests {
         drop(eng);
         assert!(gap >= Duration::from_millis(240), "reconnected {gap:?} after a 1013");
         assert!(gap < Duration::from_millis(1500), "{gap:?}");
+    }
+
+    /// No conn in the config: the first connect goes without one; a socket
+    /// that drops before its welcome connects again without one; the
+    /// welcome's minted conn is then kept, and the reconnect after the
+    /// edge's close resumes on it (`fresh: false`).
+    #[test]
+    fn with_no_conn_the_engine_keeps_the_conn_the_edge_minted() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+        const MINTED: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        async fn accept(l: &tokio::net::TcpListener) -> (Ws, String) {
+            let (s, _) = tokio::time::timeout(Duration::from_secs(3), l.accept()).await.expect("no connect").unwrap();
+            let path = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let p2 = path.clone();
+            let ws = tokio_tungstenite::accept_hdr_async(s, move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                *p2.lock().unwrap() = req.uri().to_string();
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let p = path.lock().unwrap().clone();
+            (ws, p)
+        }
+        async fn hello(ws: &mut Ws) -> serde_json::Value {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), ws.next()).await.expect("no hello") {
+                    Some(Ok(Message::Text(t))) if t.as_str() != "ping" => return serde_json::from_str(t.as_str()).unwrap(),
+                    Some(Ok(_)) => continue,
+                    other => panic!("socket ended before hello: {other:?}"),
+                }
+            }
+        }
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_l.local_addr().unwrap();
+        std_l.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            rt().block_on(async move {
+                let l = tokio::net::TcpListener::from_std(std_l).unwrap();
+                // 1: hello, then dropped before any welcome.
+                let (mut ws, path1) = accept(&l).await;
+                let h1 = hello(&mut ws).await;
+                ws.send(Message::Close(Some(CloseFrame { code: CloseCode::from(1011), reason: "boom".into() }))).await.unwrap();
+                drop(ws);
+                // 2: welcomed with a minted conn, closed by the edge a little later.
+                let (mut ws2, path2) = accept(&l).await;
+                let h2 = hello(&mut ws2).await;
+                let w = serde_json::json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": [], "conn": MINTED});
+                ws2.send(Message::text(w.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ws2.send(Message::Close(Some(CloseFrame { code: CloseCode::from(4001), reason: "nothing heard".into() })))
+                    .await
+                    .unwrap();
+                // 3: the resume, on the minted conn.
+                let (mut ws3, path3) = accept(&l).await;
+                let h3 = hello(&mut ws3).await;
+                let w3 = serde_json::json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": []});
+                ws3.send(Message::text(w3.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                (path1, h1, path2, h2, path3, h3)
+            })
+        });
+        let eng = super::Engine::start(crate::core::Config {
+            edge: format!("http://{addr}"),
+            key: "pk".into(),
+            client: "test".into(),
+            no_webrtc: true,
+            ..Default::default()
+        });
+        let (path1, h1, path2, h2, path3, h3) = server.join().unwrap();
+        drop(eng);
+        assert_eq!(path1, "/v1/connect");
+        assert_eq!(h1["fresh"], true, "{h1}");
+        assert_eq!(path2, "/v1/connect", "no conn was kept from a socket never welcomed");
+        assert_eq!(h2["fresh"], true, "{h2}");
+        assert_eq!(path3, format!("/v1/connect?conn={MINTED}"));
+        assert_eq!(h3["fresh"], false, "{h3}");
     }
 
     #[test]

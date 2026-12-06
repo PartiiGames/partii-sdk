@@ -3347,3 +3347,153 @@ fn a_path_that_never_opens_with_nothing_else_open_slows_down_after_the_fast_sche
     }
     assert!(starts.len() <= 15, "{} attempts in 20 min", starts.len());
 }
+
+// ── A conn the edge mints (PROTOCOL.md "Connecting") ──
+
+/// An engine with no conn of its own: the edge mints one.
+fn core_minted() -> Core {
+    let mut c = core(true);
+    c.cfg.conn = String::new();
+    c
+}
+
+const MINTED: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn connect_urls(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Connect { url } => Some(url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn minted_welcome(c: &mut Core, t: f64, resumed: bool, conn: &str) {
+    c.on_socket_open(t);
+    c.on_text(
+        &json!({"t": "welcome", "resumed": resumed, "relay": "ws", "ice_servers": [], "conn": conn, "leave_ack": true}).to_string(),
+        t,
+    );
+}
+
+#[test]
+fn with_no_conn_the_first_connect_goes_without_one() {
+    let mut c = core_minted();
+    assert_eq!(c.url(), "wss://edge.example/v1/connect");
+    assert_eq!(c.conn(), "");
+    c.tick(0.0);
+    assert_eq!(connect_urls(&c.drain()), vec!["wss://edge.example/v1/connect".to_string()]);
+    c.cfg.edge = "http://127.0.0.1:8787/".into();
+    assert_eq!(c.url(), "ws://127.0.0.1:8787/v1/connect");
+}
+
+#[test]
+fn the_welcomes_conn_is_kept_and_every_reconnect_resumes_with_it() {
+    let mut c = core_minted();
+    c.tick(0.0);
+    c.drain();
+    minted_welcome(&mut c, 10.0, false, MINTED);
+    assert!(c.online());
+    assert_eq!(c.conn(), MINTED);
+    assert_eq!(c.url(), format!("wss://edge.example/v1/connect?conn={MINTED}"));
+    // A dropped socket (up a while): the immediate retry resumes on the minted conn.
+    established(&mut c);
+    c.drain();
+    c.on_socket_closed(5_000.0);
+    assert_eq!(retry_at(&c), 5_000.0, "an established socket still reconnects at once");
+    c.tick(5_000.0);
+    assert_eq!(connect_urls(&c.drain()), vec![format!("wss://edge.example/v1/connect?conn={MINTED}")]);
+    // The resume's hello is not fresh, and its welcome (naming the same conn, or none) keeps it.
+    c.on_socket_open(5_010.0);
+    let hello = texts(&c.drain());
+    assert_eq!(hello[0]["fresh"], false);
+    c.on_text(r#"{"t":"welcome","resumed":true,"relay":"ws","ice_servers":[]}"#, 5_020.0);
+    assert_eq!(c.conn(), MINTED);
+}
+
+#[test]
+fn a_welcome_never_replaces_a_conn_the_engine_has() {
+    // Minted, then a welcome naming another: kept.
+    let mut c = core_minted();
+    c.tick(0.0);
+    minted_welcome(&mut c, 0.0, false, MINTED);
+    c.on_socket_closed(10.0);
+    c.tick(retry_at(&c));
+    minted_welcome(&mut c, retry_at(&c), true, &"f".repeat(64));
+    assert_eq!(c.conn(), MINTED);
+    // The engine's own conn: a welcome's conn changes nothing.
+    let mut d = core(true);
+    d.tick(0.0);
+    minted_welcome(&mut d, 0.0, false, MINTED);
+    assert_eq!(d.conn(), "c".repeat(20));
+    assert_eq!(d.url(), format!("wss://edge.example/v1/connect?conn={}", "c".repeat(20)));
+}
+
+#[test]
+fn a_welcome_conn_that_isnt_one_is_ignored() {
+    for bad in ["short", "has space and is long enough", "a/b?c=d&e=ffffffffffff", &"a".repeat(65)] {
+        let mut c = core_minted();
+        c.tick(0.0);
+        minted_welcome(&mut c, 0.0, false, bad);
+        assert_eq!(c.conn(), "", "{bad}");
+        assert_eq!(c.url(), "wss://edge.example/v1/connect");
+    }
+}
+
+#[test]
+fn a_socket_dropped_before_its_welcome_connects_again_with_no_conn() {
+    let mut c = core_minted();
+    c.tick(0.0);
+    c.drain();
+    // Opened, said hello, dropped before the welcome: a failed connect (backoff step 1).
+    c.on_socket_open(10.0);
+    c.drain();
+    c.on_socket_closed(20.0);
+    let w = retry_at(&c) - 20.0;
+    assert!((RECONNECT_BACKOFF_MS[1]..=RECONNECT_BACKOFF_MS[1] * (1.0 + RECONNECT_JITTER)).contains(&w), "{w}");
+    let t = retry_at(&c);
+    c.tick(t);
+    assert_eq!(connect_urls(&c.drain()), vec!["wss://edge.example/v1/connect".to_string()]);
+    // Never opened (refused, or a 1013 at the handshake): the next step, still no conn.
+    c.on_socket_closed_code(t + 5.0, Some(CLOSE_TRY_AGAIN_LATER));
+    let w2 = retry_at(&c) - (t + 5.0);
+    assert!((RECONNECT_BACKOFF_MS[2]..=RECONNECT_BACKOFF_MS[2] * (1.0 + RECONNECT_JITTER)).contains(&w2), "{w2}");
+    let t2 = retry_at(&c);
+    c.tick(t2);
+    assert_eq!(connect_urls(&c.drain()), vec!["wss://edge.example/v1/connect".to_string()]);
+    // Stuck connecting past the timeout: given up, retried, still no conn.
+    let gave_up = t2 + SOCK_CONNECT_TIMEOUT_MS + 10.0;
+    c.tick(gave_up);
+    c.drain();
+    let t3 = retry_at(&c);
+    c.tick(t3);
+    assert_eq!(connect_urls(&c.drain()), vec!["wss://edge.example/v1/connect".to_string()]);
+    assert_eq!(c.conn(), "");
+    // At last a welcome: kept from then on.
+    minted_welcome(&mut c, t3 + 10.0, false, MINTED);
+    assert_eq!(c.conn(), MINTED);
+    // Up but not SOCK_STABLE_MS: a failed connect, backing off as before, now resuming on the conn.
+    c.on_socket_closed(t3 + 100.0);
+    assert!(retry_at(&c) - (t3 + 100.0) >= RECONNECT_BACKOFF_MS[1]);
+    c.tick(retry_at(&c));
+    assert_eq!(connect_urls(&c.drain()), vec![format!("wss://edge.example/v1/connect?conn={MINTED}")]);
+}
+
+#[test]
+fn the_leave_post_carries_the_minted_conn() {
+    let mut c = core_minted();
+    c.tick(0.0);
+    minted_welcome(&mut c, 0.0, false, MINTED);
+    established(&mut c);
+    let id = c.create("g", Some(4), "game", "H", Value::Null);
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(1, &[1, 2])}).to_string(), 0.0);
+    c.drain();
+    c.tick(1_000.0);
+    c.leave();
+    c.drain();
+    c.tick(1_000.0 + LEAVE_ACK_MS);
+    let p = posts(&c.drain());
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].1, json!({"conn": MINTED, "key": "pk", "code": "ABCDE"}));
+}

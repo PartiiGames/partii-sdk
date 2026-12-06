@@ -90,7 +90,7 @@ impl Plugin for PartiiPlugin {
             let engine = partii_net::Engine::start(partii_net::core::Config {
                 edge: self.edge.clone(),
                 key: self.key.clone(),
-                conn: partii_net::Engine::new_conn_id(),
+                // No conn: the edge mints the session id (a faster first connect).
                 client: self.client.clone(),
                 ..Default::default()
             });

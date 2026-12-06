@@ -674,10 +674,9 @@ pub struct Engine {
 
 impl Engine {
     /// Start connecting. Events (starting with `Online`) arrive via `poll`.
-    pub fn start(mut cfg: Config) -> Self {
-        if cfg.conn.is_empty() {
-            cfg.conn = Self::new_conn_id();
-        }
+    /// An empty `cfg.conn` (faster) lets the edge mint the session's id;
+    /// [`Engine::conn`] says it once the engine is online.
+    pub fn start(cfg: Config) -> Self {
         let sh: Shared = Rc::new(RefCell::new(Inner {
             core: Core::new(cfg),
             ws: None,
@@ -742,7 +741,15 @@ impl Engine {
         }
     }
 
-    /// A fresh random connection id (one per page load).
+    /// The session's id: the config's, or the one the edge minted (empty
+    /// until the first welcome). A fresh engine started with it resumes
+    /// this one's seat.
+    pub fn conn(&self) -> String {
+        self.sh.borrow().core.conn().to_string()
+    }
+
+    /// A fresh random connection id (one per page load). Not needed: an
+    /// empty `conn` lets the edge mint one, which connects faster.
     pub fn new_conn_id() -> String {
         let mut b = [0u8; 18];
         let _ = getrandom::fill(&mut b);
@@ -899,6 +906,7 @@ pub struct WebEngine {
 #[wasm_bindgen]
 impl WebEngine {
     /// `config`: `{edge, key, conn?, client?, player_token?, no_webrtc?, away?, no_net_stats?}` (JSON).
+    /// Leave `conn` out (faster): the edge mints the session's id, and `conn()` says it once online.
     /// `"away": true` opts in to the away grace (off by default). `"no_net_stats": true`
     /// stops the room network stats reports (on by default; PROTOCOL.md "Network stats").
     #[wasm_bindgen(constructor)]
@@ -993,6 +1001,13 @@ impl WebEngine {
     /// a quit path can `await engine.leave()` before closing the page.
     pub fn leave(&self) -> js_sys::Promise {
         self.e.leave_promise()
+    }
+
+    /// The session's id (`conn`): the config's, or the one the edge minted
+    /// ("" until the first `online`). A fresh `WebEngine` with it as `conn`
+    /// resumes this one's seat.
+    pub fn conn(&self) -> String {
+        self.e.conn()
     }
 
     /// Stop this engine WITHOUT leaving the room: clears its tick and closes

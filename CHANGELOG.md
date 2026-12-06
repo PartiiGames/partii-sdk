@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `partii-net`: **the first connect is about 400 ms faster: the edge mints the session id.** A conn the engine picked itself was a brand-new Durable Object name, which Cloudflare checks worldwide before the session can start (about 650 ms before the socket opened, measured 2026-12-05). With `Config::conn` empty (now the default everywhere, `bevy_partii` included) the first connect goes without one, the edge mints the id, and the engine keeps the one its welcome names for every resume, reconnect and `POST /v1/leave`. A socket that drops before its welcome connects again with no conn. Backoff, jitter and the 1013 handling are unchanged. A conn of your own still works exactly as before.
+  - `Core::conn()`, web `Engine::conn()` and `WebEngine.conn()` give the session id (the config's or the minted one; empty until the first welcome), so a fresh engine can resume the seat. `new_conn_id()` stays, no longer needed.
+  - Needs an edge that mints (partii production since 2026-12-05); an older edge refuses a connect with no conn, so set your own conn against one.
+
 - `partii-net` (web): **no more leaked peer connections.** Every handler on a peer connection, its data channel and the session socket was `forget()`-ed, and the connection-state handler captured its own pc, so no closed RTCPeerConnection was ever collected (staging 2026-12-05, strict NAT: the host made 48 in 6 min, closed 45, collected 0). Handlers now live with their pc (or socket); closing one detaches them, closes the channel and the pc, then frees them. The state handler reads the pc from the event. A pc rebuilt without a close first lets the old one go too.
 - `partii-net`: **a WebRTC path that can't open is no longer rebuilt every ~15 s forever.** While another WebRTC path of the same link is open (TURN carrying play while the direct path fails), a failed path waits 30 s, then 60 s, then every 5 min (`PC_RETRY_SLOW_MS`). With nothing else open it keeps the fast schedule (1, 2, 4, 8, 10 s) five times, then goes to the same slow one. A path that was open and dropped still gets the 60 s short leash, and a resume still retries at once.
 
