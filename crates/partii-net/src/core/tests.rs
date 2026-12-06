@@ -3498,3 +3498,63 @@ fn the_leave_post_carries_the_minted_conn() {
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].1, json!({"conn": MINTED, "key": "pk", "code": "ABCDE"}));
 }
+
+// ── An edge from before minting (400 to a connect with no conn) ──
+
+#[test]
+fn an_edge_that_refuses_a_connect_with_no_conn_gets_one_of_ours_at_once() {
+    let mut c = core_minted();
+    c.tick(0.0);
+    c.drain();
+    c.on_socket_refused(30.0, 400);
+    let own = c.conn().to_string();
+    assert!(valid_conn(&own) && own.len() == 24, "{own}");
+    assert_eq!(retry_at(&c), 30.0, "no backoff for the switch");
+    c.tick(30.0);
+    assert_eq!(connect_urls(&c.drain()), vec![format!("wss://edge.example/v1/connect?conn={own}")]);
+    // That connect failing too backs off from the first step: the refused one was no attempt.
+    c.on_socket_closed(40.0);
+    let w = retry_at(&c) - 40.0;
+    assert!((RECONNECT_BACKOFF_MS[1]..=RECONNECT_BACKOFF_MS[1] * (1.0 + RECONNECT_JITTER)).contains(&w), "{w}");
+    // A later 400 (now to our own conn) is an ordinary failed connect, and the conn stays.
+    let t = retry_at(&c);
+    c.tick(t);
+    c.drain();
+    c.on_socket_refused(t + 5.0, 400);
+    assert_eq!(c.conn(), own);
+    let w2 = retry_at(&c) - (t + 5.0);
+    assert!((RECONNECT_BACKOFF_MS[2]..=RECONNECT_BACKOFF_MS[2] * (1.0 + RECONNECT_JITTER)).contains(&w2), "{w2}");
+    // The welcome on our own conn names no other (an old edge): nothing changes.
+    c.tick(retry_at(&c));
+    let at = retry_at(&c);
+    minted_welcome(&mut c, at, false, MINTED);
+    assert_eq!(c.conn(), own);
+}
+
+#[test]
+fn other_refusals_keep_the_usual_backoff_and_no_conn() {
+    let mut c = core_minted();
+    c.tick(0.0);
+    c.drain();
+    c.on_socket_refused(10.0, 503);
+    assert_eq!(c.conn(), "");
+    let w = retry_at(&c) - 10.0;
+    assert!((RECONNECT_BACKOFF_MS[1]..=RECONNECT_BACKOFF_MS[1] * (1.0 + RECONNECT_JITTER)).contains(&w), "{w}");
+    c.tick(retry_at(&c));
+    assert_eq!(connect_urls(&c.drain()), vec!["wss://edge.example/v1/connect".to_string()]);
+    // A 400 to an engine's own conn: a failed connect, the conn kept.
+    let mut d = core(true);
+    d.tick(0.0);
+    d.drain();
+    d.on_socket_refused(10.0, 400);
+    assert_eq!(d.conn(), "c".repeat(20));
+    assert!(retry_at(&d) - 10.0 >= RECONNECT_BACKOFF_MS[1]);
+}
+
+#[test]
+fn the_mint_probe_url_is_the_connect_path_over_http() {
+    let mut c = core_minted();
+    assert_eq!(c.mint_probe_url(), "https://edge.example/v1/connect");
+    c.cfg.edge = "ws://127.0.0.1:8787/".into();
+    assert_eq!(c.mint_probe_url(), "http://127.0.0.1:8787/v1/connect");
+}

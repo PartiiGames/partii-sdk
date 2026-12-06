@@ -5,7 +5,9 @@
 //   3. one live socket per conn: on every reconnect the old socket's handlers are detached and
 //      it is closed at once, so nothing it does later reaches the engine;
 //   4. no conn in the config: the edge mints one. The first connect (and any connect before a
-//      welcome) goes with no conn; the welcome's conn is kept for every reconnect and `conn()`.
+//      welcome) goes with no conn; the welcome's conn is kept for every reconnect and `conn()`;
+//   5. an edge from before minting (the probe answers 400): the engine switches to a conn of its
+//      own and connects with it at once.
 // Run by scripts/node-web-test.sh (builds the wasm with wasm-bindgen --target nodejs).
 
 import assert from "node:assert/strict";
@@ -68,6 +70,15 @@ class FakeWebSocket {
   }
 }
 globalThis.WebSocket = FakeWebSocket;
+
+/** The mint probe (GET /v1/connect, no upgrade): what the fake edge answers. 426 = an edge that mints. */
+let probeStatus = 426;
+const probes = [];
+globalThis.fetch = async (url, init) => {
+  const method = init?.method ?? "GET";
+  probes.push({ url: String(url), method, at: Date.now() });
+  return new Response(null, { status: method === "GET" ? probeStatus : 200 });
+};
 
 const require = createRequire(import.meta.url);
 const { WebEngine } = require(`${pkg}/partii_net.js`);
@@ -167,6 +178,38 @@ await test("a conn of the engine's own is sent as before", async () => {
   assert.equal(e.conn(), own);
   await until(() => sockets.length >= 1, 1000, "a connect");
   assert.equal(sockets[0].url, `wss://edge.invalid/v1/connect?conn=${own}`);
+  e.close();
+});
+
+await test("an edge that refuses no conn (probe 400): a conn of our own, at once", async () => {
+  probes.length = 0;
+  probeStatus = 400;
+  script = ["error-only", "open"];
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", no_webrtc: true }));
+  await until(() => sockets.length >= 2, 1000, "the switch's connect");
+  assert.equal(sockets[0].url, "wss://edge.invalid/v1/connect");
+  assert.equal(probes.length, 1);
+  assert.equal(probes[0].url, "https://edge.invalid/v1/connect");
+  const own = e.conn();
+  assert.match(own, /^[A-Za-z0-9_-]{24}$/);
+  assert.equal(sockets[1].url, `wss://edge.invalid/v1/connect?conn=${own}`);
+  const gap = sockets[1].at - sockets[0].at;
+  assert.ok(gap < 200, `switched after ${gap} ms (no backoff step)`);
+  await until(() => sockets[1].sent.some((m) => typeof m === "string" && m.includes('"hello"')), 1000, "hello");
+  e.close();
+  probeStatus = 426;
+});
+
+await test("a failed no-conn connect on an edge that mints (probe 426) keeps backing off with no conn", async () => {
+  probes.length = 0;
+  probeStatus = 426;
+  script = ["error-only", "open"];
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", no_webrtc: true }));
+  await until(() => sockets.length >= 2, 1500, "a retry");
+  assert.ok(probes.length >= 1);
+  assert.equal(e.conn(), "");
+  assert.equal(sockets[1].url, "wss://edge.invalid/v1/connect");
+  assert.ok(sockets[1].at - sockets[0].at >= 240, "the usual backoff");
   e.close();
 });
 

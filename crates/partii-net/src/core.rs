@@ -669,6 +669,55 @@ impl Core {
         &self.cfg.conn
     }
 
+    /// The edge as an http(s) base (no trailing slash).
+    fn http_base(&self) -> String {
+        let base = self.cfg.edge.trim_end_matches('/');
+        if let Some(rest) = base.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = base.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// `GET` this with no upgrade to learn whether the edge mints (for a
+    /// driver that can't see a refused upgrade's status, like a browser's
+    /// WebSocket): an edge that mints answers 426 (no upgrade), one from
+    /// before minting refuses the missing conn with 400
+    /// ([`Core::on_mint_refused`]).
+    pub fn mint_probe_url(&self) -> String {
+        format!("{}/v1/connect", self.http_base())
+    }
+
+    /// The socket's upgrade was answered with HTTP `status` instead of a
+    /// 101: a failed connect (backoff as for any), and a 400 to a connect
+    /// with no conn is an edge from before minting ([`Core::on_mint_refused`]).
+    pub fn on_socket_refused(&mut self, now: f64, status: u16) {
+        self.on_socket_closed(now);
+        if status == 400 {
+            self.on_mint_refused(now);
+        }
+    }
+
+    /// The edge refused a connect with no conn (an edge from before minting:
+    /// a 400 on the upgrade). This engine switches to a conn of its own for
+    /// the rest of its session and connects with it at once: the refused
+    /// connect counts as no attempt, so there is no backoff for the switch.
+    /// Nothing happens once the engine has a conn (its own or minted), so
+    /// this is logged at most once.
+    pub fn on_mint_refused(&mut self, now: f64) {
+        if !self.cfg.conn.is_empty() {
+            return;
+        }
+        self.cfg.conn = new_conn_id();
+        log::warn!("partii: the edge doesn't mint conns (400 to a connect with no conn); using one of our own for this session");
+        if let Sock::Down { retry_at, .. } = &mut self.sock {
+            *retry_at = now;
+            self.attempt = self.attempt.saturating_sub(1);
+        }
+    }
+
     // ── Requests from the game ──
 
     fn request(&mut self, kind: Req, mut v: Value) -> u32 {
@@ -880,14 +929,7 @@ impl Core {
         }
         l.posted = true;
         let code = l.code.clone();
-        let base = self.cfg.edge.trim_end_matches('/');
-        let base = if let Some(rest) = base.strip_prefix("wss://") {
-            format!("https://{rest}")
-        } else if let Some(rest) = base.strip_prefix("ws://") {
-            format!("http://{rest}")
-        } else {
-            base.to_string()
-        };
+        let base = self.http_base();
         let body = json!({"conn": self.cfg.conn, "key": self.cfg.key, "code": code}).to_string();
         self.out.push_back(Action::PostLeave {
             url: format!("{base}/v1/leave"),
@@ -2531,6 +2573,19 @@ mod tests;
 fn valid_conn(c: &str) -> bool {
     (16..=64).contains(&c.len())
         && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A fresh random conn of the engine's own (24 of `[A-Za-z0-9_-]`, 144
+/// bits). Not needed against an edge that mints: leave `Config::conn` empty.
+pub fn new_conn_id() -> String {
+    let mut b = [0u8; 18];
+    let _ = getrandom::fill(&mut b);
+    b.iter()
+        .map(|x| {
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[(*x & 63) as usize]
+                as char
+        })
+        .collect()
 }
 
 /// A random seed for the reconnect jitter (never 0: xorshift would stay 0).

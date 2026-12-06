@@ -69,6 +69,8 @@ enum Cmd {
 
 enum Io {
     SockOpen(u64),
+    /// The upgrade was answered with this HTTP status instead of a 101.
+    SockRefused(u64, u16),
     SockText(u64, String),
     SockBinary(u64, Vec<u8>),
     /// The socket ended: its epoch and the close code, when a close frame said one.
@@ -142,14 +144,7 @@ impl Engine {
     /// A fresh random connection id (one per launch). Not needed: an empty
     /// `conn` lets the edge mint one, which connects about 650 ms faster.
     pub fn new_conn_id() -> String {
-        let mut b = [0u8; 18];
-        getrandom::fill(&mut b).expect("random");
-        b.iter()
-            .map(|x| {
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-                    [(*x & 63) as usize] as char
-            })
-            .collect()
+        crate::core::new_conn_id()
     }
 
     /// Every event since the last call.
@@ -433,6 +428,7 @@ async fn actor(
                     Io::SockText(e, s) if e == sock_epoch => core.on_text(&s, t),
                     Io::SockBinary(e, b) if e == sock_epoch => core.on_binary(&b, t),
                     Io::SockClosed(e, code) if e == sock_epoch => { sock_out = None; core.on_socket_closed_code(t, code); }
+                    Io::SockRefused(e, status) if e == sock_epoch => { sock_out = None; core.on_socket_refused(t, status); }
                     Io::LeavePosted(ok) => core.on_leave_posted(ok),
                     Io::PcSignal { mid, path, gen, signal } => core.on_pc_signal(mid, path, gen, signal),
                     Io::PcOpen { mid, path, gen } => core.on_pc_open(mid, path, gen, t),
@@ -769,9 +765,18 @@ async fn socket(
         tokio_tungstenite::connect_async_with_config(&url, None, true),
     )
     .await;
-    let Ok(Ok((ws, _))) = conn else {
-        let _ = io.send(Io::SockClosed(epoch, None)).await;
-        return;
+    let ws = match conn {
+        Ok(Ok((ws, _))) => ws,
+        // An HTTP answer instead of the 101 (an edge from before minting
+        // refuses a connect with no conn with 400).
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
+            let _ = io.send(Io::SockRefused(epoch, r.status().as_u16())).await;
+            return;
+        }
+        _ => {
+            let _ = io.send(Io::SockClosed(epoch, None)).await;
+            return;
+        }
     };
     let (mut sink, mut stream) = ws.split();
     let _ = io.send(Io::SockOpen(epoch)).await;
@@ -1382,6 +1387,84 @@ mod tests {
         assert_eq!(h2["fresh"], true, "{h2}");
         assert_eq!(path3, format!("/v1/connect?conn={MINTED}"));
         assert_eq!(h3["fresh"], false, "{h3}");
+    }
+
+    /// An edge from before minting answers a connect with no conn with 400
+    /// (its conn check): the engine switches to a conn of its own and
+    /// connects with it at once (no backoff step), then goes online.
+    #[test]
+    fn an_edge_that_refuses_no_conn_gets_one_of_ours_at_once() {
+        use futures_util::{SinkExt, StreamExt};
+        let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_l.local_addr().unwrap();
+        std_l.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            rt().block_on(async move {
+                let l = tokio::net::TcpListener::from_std(std_l).unwrap();
+                // 1: the old edge's answer to /v1/connect with no conn.
+                let (mut s, _) = tokio::time::timeout(Duration::from_secs(3), l.accept()).await.expect("no connect").unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "request ended early");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                let body = r#"{"ok":false,"error":{"code":"bad_request","message":"conn must be 16-64 chars of [A-Za-z0-9_-]"}}"#;
+                let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                s.write_all(resp.as_bytes()).await.unwrap();
+                let _ = s.shutdown().await;
+                drop(s);
+                let refused = Instant::now();
+                // 2: the switch, on a conn of the engine's own.
+                let (s2, _) = tokio::time::timeout(Duration::from_secs(3), l.accept()).await.expect("no reconnect").unwrap();
+                let gap = refused.elapsed();
+                let path = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                let p2 = path.clone();
+                let mut ws = tokio_tungstenite::accept_hdr_async(s2, move |r: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                    *p2.lock().unwrap() = r.uri().to_string();
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(3), ws.next()).await.expect("no hello") {
+                        Some(Ok(Message::Text(t))) if t.as_str() != "ping" => break,
+                        Some(Ok(_)) => continue,
+                        other => panic!("socket ended before hello: {other:?}"),
+                    }
+                }
+                let w = serde_json::json!({"t": "welcome", "resumed": false, "relay": "ws", "ice_servers": []});
+                ws.send(Message::text(w.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let p = path.lock().unwrap().clone();
+                (req, p, gap)
+            })
+        });
+        let eng = super::Engine::start(crate::core::Config {
+            edge: format!("http://{addr}"),
+            key: "pk".into(),
+            client: "test".into(),
+            no_webrtc: true,
+            ..Default::default()
+        });
+        let mut online = false;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(4) && !online {
+            if let Some(e) = eng.next_event(Duration::from_millis(100)) {
+                online |= matches!(e, crate::core::Event::Online { .. });
+            }
+        }
+        let (req, path, gap) = server.join().unwrap();
+        drop(eng);
+        assert!(req.starts_with("GET /v1/connect HTTP/1.1\r\n"), "{req}");
+        let own = path.strip_prefix("/v1/connect?conn=").unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(own.len(), 24, "{own}");
+        assert!(own.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{own}");
+        // At once: well under the first backoff step (250 ms).
+        assert!(gap < Duration::from_millis(200), "{gap:?}");
+        assert!(online, "never online on its own conn");
     }
 
     #[test]

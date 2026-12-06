@@ -70,6 +70,11 @@ struct Inner {
     /// Promises from `leave_wait` (resolved with whether the edge has the
     /// leave, once it is over).
     leave_waiters: Vec<js_sys::Function>,
+    /// The current socket fired `open` (a browser never says why an
+    /// upgrade failed, so a no-conn socket that never opened is probed).
+    ws_opened: bool,
+    /// A mint probe (`probe_mint`) is on its way.
+    probing: bool,
 }
 
 type Shared = Rc<RefCell<Inner>>;
@@ -218,12 +223,44 @@ fn take_socket(sh: &Shared) -> Option<(WebSocket, Vec<Handler>)> {
 /// is let go and the core hears it once. Later events from it are dropped
 /// by epoch.
 fn socket_down(sh: &Shared, code: Option<u16>) {
+    let probe = {
+        let i = sh.borrow();
+        !i.ws_opened && !i.probing && i.core.conn().is_empty()
+    };
     sh.borrow_mut().ws_epoch += 1;
     if let Some((ws, h)) = take_socket(sh) {
         drop_socket(ws, h);
     }
     sh.borrow_mut().core.on_socket_closed_code(now(), code);
     perform(sh);
+    if probe {
+        probe_mint(sh);
+    }
+}
+
+/// A socket with no conn failed before it opened, and a browser never says
+/// why: ask the edge the same path without an upgrade. 400 is an edge from
+/// before minting (it refuses the missing conn first): the core switches to
+/// a conn of its own and reconnects at once. Anything else (426 from an
+/// edge that mints, no answer while offline) leaves the usual backoff.
+fn probe_mint(sh: &Shared) {
+    let Some(win) = web_sys::window() else { return };
+    let url = sh.borrow().core.mint_probe_url();
+    sh.borrow_mut().probing = true;
+    let p = win.fetch_with_str(&url);
+    let s = sh.clone();
+    spawn_local(async move {
+        let status = match JsFuture::from(p).await {
+            Ok(r) => r.dyn_into::<web_sys::Response>().map(|r| r.status()).unwrap_or(0),
+            Err(_) => 0,
+        };
+        s.borrow_mut().probing = false;
+        if s.borrow().closed || status != 400 {
+            return;
+        }
+        s.borrow_mut().core.on_mint_refused(now());
+        perform(&s);
+    });
 }
 
 fn connect(sh: &Shared, url: String) {
@@ -232,6 +269,7 @@ fn connect(sh: &Shared, url: String) {
     if let Some((ws, h)) = take_socket(sh) {
         drop_socket(ws, h);
     }
+    sh.borrow_mut().ws_opened = false;
     let Ok(ws) = WebSocket::new(&url) else {
         sh.borrow_mut().core.on_socket_closed(now());
         return;
@@ -248,6 +286,7 @@ fn connect(sh: &Shared, url: String) {
         let s = sh.clone();
         let f = Handler::new(move |_e: JsValue| {
             if live(&s) {
+                s.borrow_mut().ws_opened = true;
                 s.borrow_mut().core.on_socket_open(now());
                 perform(&s);
             }
@@ -687,6 +726,8 @@ impl Engine {
             tick: None,
             closed: false,
             leave_waiters: Vec::new(),
+            ws_opened: false,
+            probing: false,
         }));
         let s = sh.clone();
         let tick = Closure::<dyn FnMut()>::new(move || {
@@ -751,14 +792,7 @@ impl Engine {
     /// A fresh random connection id (one per page load). Not needed: an
     /// empty `conn` lets the edge mint one, which connects faster.
     pub fn new_conn_id() -> String {
-        let mut b = [0u8; 18];
-        let _ = getrandom::fill(&mut b);
-        b.iter()
-            .map(|x| {
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-                    [(*x & 63) as usize] as char
-            })
-            .collect()
+        crate::core::new_conn_id()
     }
 
     /// Every event since the last call.
