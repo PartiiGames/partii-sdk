@@ -3525,8 +3525,8 @@ fn an_edge_that_refuses_a_connect_with_no_conn_gets_one_of_ours_at_once() {
     let w2 = retry_at(&c) - (t + 5.0);
     assert!((RECONNECT_BACKOFF_MS[2]..=RECONNECT_BACKOFF_MS[2] * (1.0 + RECONNECT_JITTER)).contains(&w2), "{w2}");
     // The welcome on our own conn names no other (an old edge): nothing changes.
-    c.tick(retry_at(&c));
     let at = retry_at(&c);
+    c.tick(at);
     minted_welcome(&mut c, at, false, MINTED);
     assert_eq!(c.conn(), own);
 }
