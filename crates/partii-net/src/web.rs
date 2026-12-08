@@ -485,6 +485,32 @@ fn read_candidates(sh: &Shared, mid: u16, path: PathId, gen: u32) {
     });
 }
 
+/// Does this page have WebRTC (`RTCPeerConnection` is a function)?
+fn webrtc_present() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("RTCPeerConnection"))
+        .is_ok_and(|v| v.is_function())
+}
+
+/// Says once per page that play goes over the relay, and why.
+fn no_webrtc_note(why: &str) {
+    thread_local!(static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if !SAID.with(|s| s.replace(true)) {
+        web_sys::console::info_1(&JsValue::from_str(&format!(
+            "partii: no WebRTC here ({why}): the WebSocket relay carries play"
+        )));
+    }
+}
+
+fn js_error_text(e: &JsValue) -> String {
+    e.dyn_ref::<js_sys::Error>()
+        .map(|e| String::from(e.name()) + ": " + &String::from(e.message()))
+        .or_else(|| e.as_string())
+        .unwrap_or_else(|| "error".into())
+        .chars()
+        .take(120)
+        .collect()
+}
+
 fn create_pc(
     sh: &Shared,
     mid: u16,
@@ -494,9 +520,16 @@ fn create_pc(
     ice: Vec<IceServer>,
     relay_only: bool,
 ) {
-    let Ok(pc) = RtcPeerConnection::new_with_configuration(&rtc_config(&ice, relay_only)) else {
-        sh.borrow_mut().core.on_pc_closed(mid, path, gen, now());
-        return;
+    let pc = match RtcPeerConnection::new_with_configuration(&rtc_config(&ice, relay_only)) {
+        Ok(pc) => pc,
+        Err(e) => {
+            // No WebRTC on this page after all (a browser or runtime with it
+            // switched off throws here): relay only from now on, at once.
+            let _ = (mid, path, gen);
+            no_webrtc_note(&format!("new RTCPeerConnection threw ({})", js_error_text(&e)));
+            sh.borrow_mut().core.webrtc_unavailable(now());
+            return;
+        }
     };
     let mut handlers: Vec<Handler> = Vec::new();
     {
@@ -713,6 +746,10 @@ fn pc_signal(sh: &Shared, mid: u16, path: PathId, gen: u32, signal: Value) {
 
 /// The engine for Rust games built for the web: the native `Engine`'s API on
 /// the browser's event loop (the browser runs it; nothing blocks).
+///
+/// A page without WebRTC (no `RTCPeerConnection`, or a constructor that
+/// throws: a browser or runtime with WebRTC switched off) plays over the
+/// WebSocket relay only, from the start: no hang, no error, no ICE timeout.
 pub struct Engine {
     sh: Shared,
 }
@@ -721,7 +758,11 @@ impl Engine {
     /// Start connecting. Events (starting with `Online`) arrive via `poll`.
     /// An empty `cfg.conn` (faster) lets the edge mint the session's id;
     /// [`Engine::conn`] says it once the engine is online.
-    pub fn start(cfg: Config) -> Self {
+    pub fn start(mut cfg: Config) -> Self {
+        if !cfg.no_webrtc && !webrtc_present() {
+            no_webrtc_note("RTCPeerConnection isn't defined");
+            cfg.no_webrtc = true;
+        }
         let sh: Shared = Rc::new(RefCell::new(Inner {
             core: Core::new(cfg),
             ws: None,

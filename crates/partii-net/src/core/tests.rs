@@ -3558,3 +3558,157 @@ fn the_mint_probe_url_is_the_connect_path_over_http() {
     c.cfg.edge = "ws://127.0.0.1:8787/".into();
     assert_eq!(c.mint_probe_url(), "http://127.0.0.1:8787/v1/connect");
 }
+
+/// The `{"pc": "none"}` signals in `acts`, by recipient.
+fn no_webrtc_to(acts: &[Action]) -> Vec<u64> {
+    texts(acts)
+        .iter()
+        .filter(|t| t["t"] == "signal" && t["data"]["pc"] == "none")
+        .filter_map(|t| t["to"].as_u64())
+        .collect()
+}
+fn creates_pc(acts: &[Action]) -> bool {
+    acts.iter().any(|a| matches!(a, Action::CreatePc { .. }))
+}
+fn joined(c: &mut Core, you: u16, mids: &[u16]) {
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    c.drain();
+    c.on_text(
+        &json!({"t": "ok", "id": id, "room": room(you, mids)}).to_string(),
+        0.0,
+    );
+}
+
+#[test]
+fn an_engine_without_webrtc_tells_its_peers_and_plays_on_the_relay() {
+    // A page with no RTCPeerConnection (web.rs sets no_webrtc): never a pc,
+    // and each peer hears it has none.
+    let mut c = core(true);
+    online(&mut c, "turn");
+    joined(&mut c, 2, &[1, 2, 3]);
+    let acts = c.drain();
+    assert!(!creates_pc(&acts));
+    let mut told = no_webrtc_to(&acts);
+    told.sort();
+    assert_eq!(told, vec![1, 3]);
+    assert!(events(&acts).contains(&Event::PeerConnected {
+        mid: 1,
+        path: PathId::Ws
+    }));
+    // Offers from a peer that didn't hear it (an older engine) go unanswered.
+    c.on_text(&json!({"t": "signal", "from": 1, "data": {"pc": "turn", "gen": 1, "type": "offer", "sdp": "x"}}).to_string(), 1.0);
+    assert!(!creates_pc(&c.drain()));
+    for t in [100.0, 20_000.0, 400_000.0] {
+        c.tick(t);
+        assert!(!creates_pc(&c.drain()), "no retry at {t}");
+    }
+}
+
+#[test]
+fn a_throwing_constructor_turns_webrtc_off_at_once() {
+    // The lower member offers on both paths; the driver's constructor throws.
+    let mut c = core(false);
+    online(&mut c, "turn");
+    joined(&mut c, 1, &[1, 2, 3]);
+    c.tick(1.0);
+    let acts = c.drain();
+    assert!(creates_pc(&acts));
+    assert!(!c.webrtc_off());
+    c.webrtc_unavailable(1.0);
+    assert!(c.webrtc_off());
+    let acts = c.drain();
+    let mut told = no_webrtc_to(&acts);
+    told.sort();
+    assert_eq!(told, vec![2, 3], "every peer hears it once");
+    let closed: Vec<(u16, PathId)> = acts
+        .iter()
+        .filter_map(|a| match a {
+            Action::ClosePc { mid, path } => Some((*mid, *path)),
+            _ => None,
+        })
+        .collect();
+    for mid in [2, 3] {
+        for path in [PathId::Turn, PathId::Direct] {
+            assert!(closed.contains(&(mid, path)), "{mid} {path:?} closed");
+        }
+    }
+    // No retries, no ICE timeout: play is already on the relay.
+    for t in [2.0, 1_500.0, 13_000.0, 40_000.0, 400_000.0] {
+        c.tick(t);
+        assert!(!creates_pc(&c.drain()), "no pc at {t}");
+    }
+    c.send(2, true, b"in", 2.0);
+    assert!(c.drain().iter().any(
+        |a| matches!(a, Action::SendBinary(f) if (f[0] == RELAY_FRAME || f[0] == RELAY_BUNDLE) && f.ends_with(b"in"))
+    ));
+    // Idempotent: a second report says nothing again.
+    c.webrtc_unavailable(3.0);
+    assert!(no_webrtc_to(&c.drain()).is_empty());
+    // A member who joins later hears it as its link starts.
+    c.on_text(&json!({"t": "member_joined", "member": {"mid": 4, "kind": "game", "name": "", "meta": null, "status": "active"}}).to_string(), 5.0);
+    let acts = c.drain();
+    assert_eq!(no_webrtc_to(&acts), vec![4]);
+    assert!(!creates_pc(&acts));
+}
+
+#[test]
+fn a_peer_without_webrtc_gets_no_offers() {
+    // The offerer (mid 1) with WebRTC; mid 2 says it has none.
+    let mut c = core(false);
+    online(&mut c, "turn");
+    joined(&mut c, 1, &[1, 2, 3]);
+    c.tick(1.0);
+    assert!(creates_pc(&c.drain()));
+    c.on_text(
+        &json!({"t": "signal", "from": 2, "data": {"pc": "none"}}).to_string(),
+        2.0,
+    );
+    let acts = c.drain();
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        Action::ClosePc {
+            mid: 2,
+            path: PathId::Turn
+        }
+    )));
+    // Its paths are gone for good: the timeout and the backoff never rebuild them.
+    for t in [2_500.0, 14_000.0, 40_000.0, 400_000.0] {
+        c.tick(t);
+        let acts = c.drain();
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::CreatePc { mid: 2, .. })),
+            "no pc to 2 at {t}"
+        );
+    }
+    // A late answer or restart from it is ignored; mid 3 keeps its WebRTC paths.
+    c.on_text(&json!({"t": "signal", "from": 2, "data": {"pc": "turn", "gen": 1, "type": "restart"}}).to_string(), 500_000.0);
+    assert!(!creates_pc(&c.drain()));
+    assert!(c.peers[&3].pcs.contains_key(&PathId::Turn));
+    assert!(c.peers[&2].pcs.is_empty());
+    // A message to it rides the relay.
+    c.send(2, false, b"x", 500_001.0);
+    assert!(c
+        .drain()
+        .iter()
+        .any(|a| matches!(a, Action::SendBinary(f) if f[0] == RELAY_FRAME || f[0] == RELAY_BUNDLE)));
+    // It leaves: a new member with its mid starts fresh.
+    c.on_text(&json!({"t": "member_left", "mid": 2, "reason": "left"}).to_string(), 600_000.0);
+    c.on_text(&json!({"t": "member_joined", "member": {"mid": 2, "kind": "game", "name": "", "meta": null, "status": "active"}}).to_string(), 600_001.0);
+    c.tick(600_002.0);
+    assert!(c.drain().iter().any(|a| matches!(a, Action::CreatePc { mid: 2, .. })));
+}
+
+#[test]
+fn a_no_webrtc_note_before_member_joined_is_kept() {
+    let mut c = core(false);
+    online(&mut c, "turn");
+    joined(&mut c, 1, &[1]);
+    c.drain();
+    c.on_text(
+        &json!({"t": "signal", "from": 5, "data": {"pc": "none"}}).to_string(),
+        1.0,
+    );
+    c.on_text(&json!({"t": "member_joined", "member": {"mid": 5, "kind": "game", "name": "", "meta": null, "status": "active"}}).to_string(), 2.0);
+    c.tick(3.0);
+    assert!(!c.drain().iter().any(|a| matches!(a, Action::CreatePc { mid: 5, .. })));
+}

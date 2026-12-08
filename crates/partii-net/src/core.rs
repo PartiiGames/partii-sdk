@@ -170,6 +170,10 @@ pub struct Config {
     /// Optional player token (signed-in player).
     pub player_token: Option<String>,
     /// Skip WebRTC paths (ws relay only); for tests and locked-down hosts.
+    /// The web driver also sets it when the page has no `RTCPeerConnection`,
+    /// and [`Core::webrtc_unavailable`] turns it on when the constructor
+    /// throws. An engine without WebRTC tells each peer (`signal` data
+    /// `{"pc": "none"}`), so theirs never offer to it.
     pub no_webrtc: bool,
     /// Opt in to the away grace (PROTOCOL.md "Away"); off by default, so an
     /// engine behaves exactly as before. On, the engine says `caps: ["away"]`
@@ -490,6 +494,9 @@ pub struct Core {
     early_announce: Option<(u16, Topology)>,
     /// Members a send to was refused in a star (each said once per room).
     refused: BTreeSet<u16>,
+    /// Members whose engine said it has no WebRTC (`{"pc": "none"}`): their
+    /// links stay on the ws relay, with no WebRTC paths to retry.
+    rtc_off: BTreeSet<u16>,
     /// The latest `now` the driver gave (for requests that carry none).
     clock: f64,
     /// Tokens of `auth` requests in flight, by request id: on `ok` the
@@ -556,6 +563,7 @@ impl Core {
             entered_at: 0.0,
             early_announce: None,
             refused: BTreeSet::new(),
+            rtc_off: BTreeSet::new(),
             clock: 0.0,
             auths: BTreeMap::new(),
             blackholed: [false; 3],
@@ -1307,6 +1315,7 @@ impl Core {
             "member_left" => {
                 let mid = m["mid"].as_u64().unwrap_or(0) as u16;
                 self.drop_peer(mid);
+                self.rtc_off.remove(&mid);
                 if let Some(r) = self.room.as_mut() {
                     r.members.retain(|x| x.mid != mid);
                 }
@@ -1471,6 +1480,55 @@ impl Core {
         pc.lost_at = None;
         p.link.set_open(path, true, now);
         self.flush_link(mid, now);
+    }
+
+    /// The driver found this page has no WebRTC (no `RTCPeerConnection`, or
+    /// its constructor threw): from now on this engine is ws relay only, as
+    /// if `Config::no_webrtc` were set. Every WebRTC path goes (no retries,
+    /// no waiting on an ICE timeout: play is already on the relay, which is
+    /// open the moment both peers are in the room), and every peer hears
+    /// `{"pc": "none"}` so it stops offering. Idempotent.
+    pub fn webrtc_unavailable(&mut self, now: f64) {
+        if self.cfg.no_webrtc {
+            return;
+        }
+        self.cfg.no_webrtc = true;
+        for mid in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.drop_pcs(mid, now);
+            self.say_no_webrtc(mid);
+        }
+    }
+
+    /// Is this engine ws relay only (no WebRTC here, or `Config::no_webrtc`)?
+    pub fn webrtc_off(&self) -> bool {
+        self.cfg.no_webrtc
+    }
+
+    /// Ends every WebRTC path of the link to `mid`; play stays on the relay.
+    fn drop_pcs(&mut self, mid: u16, now: f64) {
+        let Some(p) = self.peers.get_mut(&mid) else {
+            return;
+        };
+        let paths: Vec<PathId> = p.pcs.keys().copied().collect();
+        for path in paths {
+            p.link.set_open(path, false, now);
+            self.out.push_back(Action::ClosePc { mid, path });
+        }
+        p.pcs.clear();
+        self.flush_link(mid, now);
+    }
+
+    /// Tells `mid` this engine has no WebRTC (engines from before ignore it).
+    fn say_no_webrtc(&mut self, mid: u16) {
+        if self.online() {
+            self.text(json!({"t": "signal", "to": mid, "data": {"pc": "none"}}));
+        }
+    }
+
+    /// A member said it has no WebRTC: its link keeps the relay only.
+    fn on_no_webrtc(&mut self, from: u16, now: f64) {
+        self.rtc_off.insert(from);
+        self.drop_pcs(from, now);
     }
 
     pub fn on_pc_closed(&mut self, mid: u16, path: PathId, gen: u32, now: f64) {
@@ -1848,6 +1906,7 @@ impl Core {
         self.settled = false;
         self.early_announce = None;
         self.refused.clear();
+        self.rtc_off.clear();
         let mids: Vec<u16> = self.peers.keys().copied().collect();
         for mid in mids {
             self.drop_peer(mid);
@@ -1871,7 +1930,9 @@ impl Core {
                 stats: LinkStats::new(now),
             },
         );
-        if !self.cfg.no_webrtc {
+        if self.cfg.no_webrtc {
+            self.say_no_webrtc(mid);
+        } else if !self.rtc_off.contains(&mid) {
             for path in self.webrtc_paths() {
                 self.peers.get_mut(&mid).unwrap().pcs.insert(
                     path,
@@ -2054,6 +2115,15 @@ impl Core {
             Some("turn") => PathId::Turn,
             Some("direct") => PathId::Direct,
             Some("net") => return self.on_announce(from, data, now),
+            Some("none") => {
+                if self.peers.contains_key(&from) {
+                    self.on_no_webrtc(from, now);
+                } else {
+                    // Before its member_joined: remembered for add_peer.
+                    self.rtc_off.insert(from);
+                }
+                return;
+            }
             _ => return,
         };
         let gen = data["gen"].as_u64().unwrap_or(0) as u32;
@@ -2073,7 +2143,7 @@ impl Core {
                 return;
             }
         }
-        if self.cfg.no_webrtc || !self.allowed(path) {
+        if self.cfg.no_webrtc || !self.allowed(path) || self.rtc_off.contains(&from) {
             return;
         }
         if data["type"] == "restart" {
