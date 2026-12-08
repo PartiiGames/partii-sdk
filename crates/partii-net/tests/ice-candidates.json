@@ -62,6 +62,16 @@
    "why": "a public host address"
   },
   {
+   "in": "candidate:842163049 1 udp 2122260223 08.8.8.8 50000 typ host",
+   "out": "drop",
+   "why": "an IPv4 with a leading zero isn't an address"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 [2606:4700::1111] 50000 typ host",
+   "out": "keep",
+   "why": "a bracketed public IPv6"
+  },
+  {
    "in": "candidate:842163049 1 udp 2122260223 fe80::1c2d:3e4f:5a6b:7c8d 50000 typ host",
    "out": "drop",
    "why": "IPv6 link-local"
