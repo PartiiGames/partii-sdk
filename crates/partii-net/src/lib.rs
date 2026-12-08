@@ -6,6 +6,7 @@
 //! Guide: <https://partii.games/docs/GUIDE.md>; wire protocol:
 //! <https://partii.games/docs/PROTOCOL.md>.
 pub mod arq;
+pub mod cand;
 pub mod core;
 pub mod link;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]

@@ -1,0 +1,287 @@
+{
+ "about": "ICE candidate filter table (partii-backend 2026-12-08). One table for partii-net (crates/partii-net/src/cand.rs) and partii's edge signalling (platform/edge/src/candidates.ts, a byte-identical copy at platform/edge/test/fixtures/ice-candidates.json). out: keep (sent as is), drop (not sent), rewrite (sent as `to`). sdp: whole descriptions, in -> out.",
+ "candidates": [
+  {
+   "in": "candidate:842163049 1 udp 2122260223 192.168.1.20 50000 typ host generation 0 ufrag abcd network-id 1",
+   "out": "drop",
+   "why": "private 192.168/16"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 10.0.0.5 50000 typ host",
+   "out": "drop",
+   "why": "private 10/8"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 172.16.0.1 50000 typ host",
+   "out": "drop",
+   "why": "private 172.16/12, low end"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 172.31.255.254 50000 typ host",
+   "out": "drop",
+   "why": "private 172.16/12, high end"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 172.32.0.1 50000 typ host",
+   "out": "keep",
+   "why": "just outside 172.16/12"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 100.64.0.1 50000 typ host",
+   "out": "drop",
+   "why": "CGNAT 100.64/10"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 100.127.255.255 50000 typ host",
+   "out": "drop",
+   "why": "CGNAT, high end"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 100.128.0.1 50000 typ host",
+   "out": "keep",
+   "why": "just outside CGNAT"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 169.254.10.20 50000 typ host",
+   "out": "drop",
+   "why": "link-local"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 127.0.0.1 50000 typ host",
+   "out": "drop",
+   "why": "loopback"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 0.0.0.0 50000 typ host",
+   "out": "drop",
+   "why": "unspecified address"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 203.0.113.7 50000 typ host",
+   "out": "keep",
+   "why": "a public host address"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 fe80::1c2d:3e4f:5a6b:7c8d 50000 typ host",
+   "out": "drop",
+   "why": "IPv6 link-local"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 fe80::1%eth0 50000 typ host",
+   "out": "drop",
+   "why": "IPv6 link-local with a zone"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 fd12:3456:789a::1 50000 typ host",
+   "out": "drop",
+   "why": "IPv6 ULA fd00::/8"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 fc00::1 50000 typ host",
+   "out": "drop",
+   "why": "IPv6 ULA fc00::/8"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 ::1 50000 typ host",
+   "out": "drop",
+   "why": "IPv6 loopback"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 ::ffff:192.168.0.1 50000 typ host",
+   "out": "drop",
+   "why": "IPv4-mapped private"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 fec0::1 50000 typ host",
+   "out": "drop",
+   "why": "IPv6 site-local"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 2606:4700::1111 50000 typ host",
+   "out": "keep",
+   "why": "a public IPv6 address"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 ::ffff:203.0.113.9 50000 typ host",
+   "out": "keep",
+   "why": "IPv4-mapped public"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50000 typ host generation 0 network-cost 999",
+   "out": "keep",
+   "why": "an mDNS name"
+  },
+  {
+   "in": "candidate:842163049 1 udp 2122260223 4B4F2A4E-1C1D-4A4B-9F5E-1234567890AB.local 50000 typ host",
+   "out": "keep",
+   "why": "an mDNS name in capitals"
+  },
+  {
+   "in": "candidate:842163049 1 tcp 1518280447 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 9 typ host tcptype active generation 0",
+   "out": "keep",
+   "why": "a TCP mDNS candidate"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 10.0.0.5 rport 50000 generation 0",
+   "out": "rewrite",
+   "to": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0",
+   "why": "srflx with a private raddr (camera granted)"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 192.168.1.2 rport 5000 generation 0 ufrag x network-id 1",
+   "out": "rewrite",
+   "to": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0 ufrag x network-id 1",
+   "why": "srflx with a private raddr and more extensions"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0",
+   "out": "keep",
+   "why": "srflx with raddr already hidden"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 2606:4700::1 61000 typ srflx raddr :: rport 0",
+   "out": "keep",
+   "why": "IPv6 srflx with raddr already hidden"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 9",
+   "out": "rewrite",
+   "to": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0",
+   "why": "a hidden raddr gets rport 0 too"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 10.0.0.1 generation 0",
+   "out": "rewrite",
+   "to": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 generation 0",
+   "why": "a private raddr with no rport"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local rport 5000",
+   "out": "keep",
+   "why": "srflx with an mDNS raddr"
+  },
+  {
+   "in": "candidate:842163049 1 udp 41885439 198.51.100.20 3478 typ relay raddr 203.0.113.7 rport 61000 generation 0",
+   "out": "keep",
+   "why": "relay with a public raddr"
+  },
+  {
+   "in": "candidate:842163049 1 udp 41885439 198.51.100.20 3478 typ relay raddr fd00::1 rport 1",
+   "out": "rewrite",
+   "to": "candidate:842163049 1 udp 41885439 198.51.100.20 3478 typ relay raddr 0.0.0.0 rport 0",
+   "why": "relay with a ULA raddr"
+  },
+  {
+   "in": "candidate:842163049 1 udp 41885439 10.10.0.9 3478 typ relay raddr 203.0.113.7 rport 61000",
+   "out": "drop",
+   "why": "a relay on a private address"
+  },
+  {
+   "in": "candidate:842163049 1 udp 1845501695 192.168.0.9 50000 typ prflx raddr 0.0.0.0 rport 0",
+   "out": "drop",
+   "why": "prflx on a private address"
+  },
+  {
+   "in": "a=candidate:842163049 1 UDP 2122260223 192.168.0.4 50000 typ host",
+   "out": "drop",
+   "why": "an SDP line, private"
+  },
+  {
+   "in": "a=candidate:842163049 1 UDP 2122260223 198.51.100.4 50000 typ host",
+   "out": "keep",
+   "why": "an SDP line, public"
+  },
+  {
+   "in": "",
+   "out": "keep",
+   "why": "end of candidates"
+  },
+  {
+   "in": "candidate:1 1 udp 2122260223 192.168.1.20",
+   "out": "drop",
+   "why": "too short"
+  },
+  {
+   "in": "candidate:1 1 udp abc 203.0.113.7 50000 typ host",
+   "out": "drop",
+   "why": "priority not a number"
+  },
+  {
+   "in": "candidate:1 1 udp 1 203.0.113.7 70000 typ host",
+   "out": "drop",
+   "why": "port out of range"
+  },
+  {
+   "in": "candidate:1 1 udp 1 203.0.113.7 5000 type host",
+   "out": "drop",
+   "why": "no typ"
+  },
+  {
+   "in": "candidate:1 1 udp 1 example.com 5000 typ host",
+   "out": "drop",
+   "why": "a DNS name that isn't mDNS"
+  },
+  {
+   "in": "candidate:1 1 udp 1 203.0.113.7 5000 typ host raddr",
+   "out": "drop",
+   "why": "an extension without a value"
+  },
+  {
+   "in": "candidate:1 1 udp 1 203.0.113.7 5000 typ weird",
+   "out": "drop",
+   "why": "unknown type"
+  },
+  {
+   "in": "candidate:1 1 udp 1  203.0.113.7 5000 typ host",
+   "out": "drop",
+   "why": "a double space"
+  },
+  {
+   "in": "candidate:1 1 udp 1 203.0.113.7 5000 typ srflx raddr nothost rport 1",
+   "out": "drop",
+   "why": "raddr not an address"
+  },
+  {
+   "in": "candidate:1 1 udp 1 203.0.113.7 5000 typ srflx raddr 10.0.0.1 rport x",
+   "out": "drop",
+   "why": "rport not a number"
+  },
+  {
+   "in": "hello",
+   "out": "drop",
+   "why": "not a candidate"
+  },
+  {
+   "in": "candidate: 1 udp 1 203.0.113.7 5000 typ host",
+   "out": "drop",
+   "why": "empty foundation"
+  }
+ ],
+ "sdp": [
+  {
+   "name": "an offer with private addresses",
+   "in": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 192.168.1.20\r\na=rtcp:9 IN IP4 10.0.0.5\r\na=candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host generation 0\r\na=candidate:2 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50001 typ host generation 0\r\na=candidate:3 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 192.168.1.20 rport 50000 generation 0\r\na=candidate:4 1 udp 1 bad\r\na=end-of-candidates\r\na=ice-ufrag:abcd\r\n",
+   "out": "v=0\r\no=- 4611731400430051336 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=candidate:2 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50001 typ host generation 0\r\na=candidate:3 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0\r\na=end-of-candidates\r\na=ice-ufrag:abcd\r\n"
+  },
+  {
+   "name": "nothing private: unchanged",
+   "in": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\nc=IN IP4 0.0.0.0\r\nc=IN IP6 ::\r\na=candidate:5 1 udp 1 203.0.113.7 5000 typ host\r\n",
+   "out": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\nc=IN IP4 0.0.0.0\r\nc=IN IP6 ::\r\na=candidate:5 1 udp 1 203.0.113.7 5000 typ host\r\n"
+  },
+  {
+   "name": "IPv6 c= and o=, LF endings",
+   "in": "o=- 1 2 IN IP6 fe80::1\nc=IN IP6 fd00::2\nc=IN IP4 203.0.113.7\n",
+   "out": "o=- 1 2 IN IP6 0.0.0.0\nc=IN IP6 0.0.0.0\nc=IN IP4 203.0.113.7\n"
+  },
+  {
+   "name": "a multicast-style ttl suffix",
+   "in": "c=IN IP4 10.1.2.3/127\r\n",
+   "out": "c=IN IP4 0.0.0.0\r\n"
+  },
+  {
+   "name": "no trailing newline",
+   "in": "a=candidate:1 1 udp 1 10.0.0.1 9 typ host",
+   "out": ""
+  }
+ ]
+}

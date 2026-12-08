@@ -3712,3 +3712,28 @@ fn a_no_webrtc_note_before_member_joined_is_kept() {
     c.tick(3.0);
     assert!(!c.drain().iter().any(|a| matches!(a, Action::CreatePc { mid: 5, .. })));
 }
+
+#[test]
+fn no_private_address_leaves_or_arrives_in_a_signal() {
+    let mut c = core(false);
+    online(&mut c, "turn");
+    joined(&mut c, 1, &[1, 2]);
+    c.tick(1.0);
+    c.drain();
+    let host = json!({"type": "cand", "cand": {"candidate": "candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host", "sdpMid": "0", "sdpMLineIndex": 0}});
+    c.on_pc_signal(2, PathId::Direct, 1, host);
+    assert!(texts(&c.drain()).is_empty(), "a private host candidate isn't sent");
+    let srflx = json!({"type": "cand", "cand": {"candidate": "candidate:2 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 10.0.0.5 rport 50000", "sdpMid": "0"}});
+    c.on_pc_signal(2, PathId::Direct, 1, srflx);
+    let sent = texts(&c.drain());
+    assert_eq!(sent[0]["data"]["cand"]["candidate"], "candidate:2 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0");
+    assert_eq!(sent[0]["data"]["pc"], "direct");
+    c.on_pc_signal(2, PathId::Direct, 1, json!({"type": "offer", "sdp": "v=0\r\nc=IN IP4 10.0.0.5\r\na=candidate:1 1 udp 1 10.0.0.5 9 typ host\r\n"}));
+    assert_eq!(texts(&c.drain())[0]["data"]["sdp"], "v=0\r\nc=IN IP4 0.0.0.0\r\n");
+    // Arriving from an older engine: the same rules before the driver sees it.
+    let gen = c.peers[&2].pcs[&PathId::Direct].gen;
+    c.on_text(&json!({"t": "signal", "from": 2, "data": {"pc": "direct", "gen": gen, "type": "cand", "cand": {"candidate": "candidate:1 1 udp 1 fd00::5 9 typ host"}}}).to_string(), 2.0);
+    assert!(!c.drain().iter().any(|a| matches!(a, Action::PcSignal { .. })));
+    c.on_text(&json!({"t": "signal", "from": 2, "data": {"pc": "direct", "gen": gen, "type": "cand", "cand": {"candidate": "candidate:1 1 udp 1 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 9 typ host"}}}).to_string(), 3.0);
+    assert!(c.drain().iter().any(|a| matches!(a, Action::PcSignal { .. })));
+}

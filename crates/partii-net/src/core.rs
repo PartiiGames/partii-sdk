@@ -1456,7 +1456,13 @@ impl Core {
     }
 
     /// The driver's peer connection produced a signal to send.
-    pub fn on_pc_signal(&mut self, mid: u16, path: PathId, gen: u32, mut signal: Value) {
+    /// A signal from the driver's peer connection, to `mid`. Candidates and
+    /// descriptions go through [`crate::cand`] first: no raw private address
+    /// leaves the engine (a dropped candidate isn't sent).
+    pub fn on_pc_signal(&mut self, mid: u16, path: PathId, gen: u32, signal: Value) {
+        let Some(mut signal) = crate::cand::filter_signal(signal) else {
+            return;
+        };
         signal["pc"] = json!(path.name());
         signal["gen"] = json!(gen);
         if self.online() {
@@ -2170,12 +2176,16 @@ impl Core {
             self.start_pc(from, path, Some(gen), now);
         }
         if self.peers[&from].pcs.get(&path).map(|p| p.gen) == Some(gen) {
-            self.out.push_back(Action::PcSignal {
-                mid: from,
-                path,
-                gen,
-                signal: data.clone(),
-            });
+            // An older engine's candidates and descriptions get the same
+            // rules on the way in (crate::cand).
+            if let Some(signal) = crate::cand::filter_signal(data.clone()) {
+                self.out.push_back(Action::PcSignal {
+                    mid: from,
+                    path,
+                    gen,
+                    signal,
+                });
+            }
         }
     }
 
