@@ -526,7 +526,10 @@ fn create_pc(
             // No WebRTC on this page after all (a browser or runtime with it
             // switched off throws here): relay only from now on, at once.
             let _ = (mid, path, gen);
-            no_webrtc_note(&format!("new RTCPeerConnection threw ({})", js_error_text(&e)));
+            no_webrtc_note(&format!(
+                "new RTCPeerConnection threw ({})",
+                js_error_text(&e)
+            ));
             sh.borrow_mut().core.webrtc_unavailable(now());
             return;
         }

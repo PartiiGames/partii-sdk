@@ -72,7 +72,10 @@ fn v6_private(a: Ipv6Addr) -> bool {
 /// or, when it isn't one, None.
 fn ip(s: &str) -> Option<IpAddr> {
     let s = s.split('%').next().unwrap_or(s);
-    let s = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(s);
+    let s = s
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(s);
     s.parse().ok()
 }
 
@@ -94,14 +97,15 @@ fn unspecified(s: &str) -> bool {
 fn mdns(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.strip_suffix(".local").is_some_and(|l| {
-        !l.is_empty()
-            && l.len() <= 63
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
 fn digits(s: &str, max: u64) -> bool {
-    !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|v| v <= max)
+    !s.is_empty()
+        && s.len() <= 10
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().is_ok_and(|v| v <= max)
 }
 
 /// One candidate (`candidate:…`, with or without a leading `a=`), by the
@@ -118,7 +122,9 @@ pub fn filter_candidate(line: &str) -> Verdict {
     let ice_char = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
     let ok = t.len() >= 8
         && t.len() % 2 == 0
-        && t[0].strip_prefix("candidate:").is_some_and(|f| !f.is_empty() && f.len() <= 32 && f.bytes().all(ice_char))
+        && t[0]
+            .strip_prefix("candidate:")
+            .is_some_and(|f| !f.is_empty() && f.len() <= 32 && f.bytes().all(ice_char))
         && digits(&t[1], 256)
         && !t[2].is_empty()
         && t[2].len() <= 8
@@ -160,11 +166,7 @@ pub fn filter_candidate(line: &str) -> Verdict {
                     raddr_private = true;
                 }
             }
-            "rport" => {
-                if !digits(&value, 65535) {
-                    return Verdict::Drop;
-                }
-            }
+            "rport" if !digits(&value, 65535) => return Verdict::Drop,
             _ => {}
         }
         i += 2;
@@ -187,9 +189,14 @@ pub fn filter_candidate(line: &str) -> Verdict {
 /// An `IN IP4|IP6 <addr>` tail (c=, o=, a=rtcp:) with a private address
 /// rewritten to `0.0.0.0` (a `/ttl` suffix goes with it).
 fn hide_conn_addr(tokens: &mut [String], at: usize) -> bool {
-    let Some(a) = tokens.get(at) else { return false };
+    let Some(a) = tokens.get(at) else {
+        return false;
+    };
     let addr = a.split('/').next().unwrap_or(a);
-    if tokens.get(at - 1).is_some_and(|f| f == "IP4" || f == "IP6") && private_ip(addr) && !unspecified(addr) {
+    if tokens.get(at - 1).is_some_and(|f| f == "IP4" || f == "IP6")
+        && private_ip(addr)
+        && !unspecified(addr)
+    {
         tokens[at] = "0.0.0.0".into();
         return true;
     }
@@ -260,7 +267,8 @@ mod tests {
     /// The table both implementations pass (the edge's test reads its copy).
     #[test]
     fn the_shared_table() {
-        let table: serde_json::Value = serde_json::from_str(include_str!("../tests/ice-candidates.json")).unwrap();
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/ice-candidates.json")).unwrap();
         let mut n = 0;
         for case in table["candidates"].as_array().unwrap() {
             let input = case["in"].as_str().unwrap();
@@ -268,14 +276,23 @@ mod tests {
             match case["out"].as_str().unwrap() {
                 "keep" => assert_eq!(got, Verdict::Keep, "{input}"),
                 "drop" => assert_eq!(got, Verdict::Drop, "{input}"),
-                "rewrite" => assert_eq!(got, Verdict::Rewrite(case["to"].as_str().unwrap().into()), "{input}"),
+                "rewrite" => assert_eq!(
+                    got,
+                    Verdict::Rewrite(case["to"].as_str().unwrap().into()),
+                    "{input}"
+                ),
                 o => panic!("bad table entry {o}"),
             }
             n += 1;
         }
         for case in table["sdp"].as_array().unwrap() {
             let input = case["in"].as_str().unwrap();
-            assert_eq!(filter_sdp(input), case["out"].as_str().unwrap(), "{}", case["name"]);
+            assert_eq!(
+                filter_sdp(input),
+                case["out"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
             n += 1;
         }
         assert!(n >= 30, "the table has {n} cases");
@@ -291,8 +308,14 @@ mod tests {
         let end = json!({"type": "cand", "cand": {"candidate": "", "sdpMid": "0"}});
         assert_eq!(filter_signal(end.clone()), Some(end));
         let srflx = json!({"type": "cand", "cand": {"candidate": "candidate:2 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 10.0.0.5 rport 50000"}});
-        assert_eq!(filter_signal(srflx).unwrap()["cand"]["candidate"], "candidate:2 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0");
+        assert_eq!(
+            filter_signal(srflx).unwrap()["cand"]["candidate"],
+            "candidate:2 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0"
+        );
         let offer = json!({"type": "offer", "sdp": "v=0\r\no=- 1 2 IN IP4 192.168.0.2\r\nc=IN IP4 10.1.2.3\r\na=candidate:1 1 udp 1 10.0.0.1 9 typ host\r\n"});
-        assert_eq!(filter_signal(offer).unwrap()["sdp"], "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\nc=IN IP4 0.0.0.0\r\n");
+        assert_eq!(
+            filter_signal(offer).unwrap()["sdp"],
+            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\nc=IN IP4 0.0.0.0\r\n"
+        );
     }
 }
