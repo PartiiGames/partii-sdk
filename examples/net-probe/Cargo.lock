@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "partii-rtc"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "bytes",
  "hex",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "partii-webrtc"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "async-broadcast",
  "async-channel",
