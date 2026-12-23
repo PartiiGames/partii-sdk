@@ -562,7 +562,16 @@ async fn socket(
         Duration::from_secs(10),
         // No Nagle: relay frames are small and latency-bound; Nagle held
         // each behind the previous one's ACK (delayed ACKs: up to ~40 ms).
-        tokio_tungstenite::connect_async_with_config(&url, None, true),
+        // Our own TLS config: rustls's default one panics in a game whose other
+        // crates bring a second crypto provider (ureq 3.6 does).
+        tokio_tungstenite::connect_async_tls_with_config(
+            &url,
+            None,
+            true,
+            Some(tokio_tungstenite::Connector::Rustls(
+                crate::turn_tls::tls_config(),
+            )),
+        ),
     )
     .await;
     let Ok(Ok((ws, _))) = conn else {
@@ -905,4 +914,22 @@ fn selected_pair(report: &RTCStatsReport) -> Value {
         "local": cand(&pair.local_candidate_id),
         "remote": cand(&pair.remote_candidate_id),
     })
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    /// This test build has rustls's two providers (see the dev-dependencies): a
+    /// wss:// connect must fail like any other, not panic.
+    #[tokio::test]
+    async fn a_second_crypto_provider_is_no_panic() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://localhost:{}/", l.local_addr().unwrap().port());
+        tokio::spawn(async move { while l.accept().await.is_ok() {} });
+        let (_text, text) = async_channel::unbounded();
+        let (io, _events) = async_channel::unbounded();
+        let end = tokio::spawn(socket(url, 1, text, io)).await;
+        assert!(end.is_ok(), "{end:?}");
+    }
 }

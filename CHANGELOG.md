@@ -1,5 +1,11 @@
 # Changelog
 
+## partii-net 0.2.2 (not published yet)
+
+Only `partii-net` moves. Games on 0.2.1 get it with `cargo update -p partii-net`.
+
+- Native: **rooms no longer fail in a game that also uses `partii-client` or `partii-account`.** `ureq` 3.6 (2026-12-05) brings rustls a second crypto provider, and the session socket then panicked at its first connect: the engine stayed offline. A game with a `Cargo.lock` from before that isn't affected. The socket now names its provider.
+
 ## 0.2.1 (unreleased)
 
 Every SDK crate moves to 0.2.1. Patch bump: one new `Config` field, on by default.

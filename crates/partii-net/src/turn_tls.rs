@@ -58,7 +58,7 @@ pub(crate) fn frame_len(buf: &[u8]) -> Result<Option<usize>, ()> {
     Ok((buf.len() >= total).then_some(total))
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
