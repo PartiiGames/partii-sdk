@@ -35,7 +35,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 partii-protocol = { version = "0.2.1", path = "crates/partii-protocol" }
 partii-netcode = { version = "0.2.1", path = "crates/partii-netcode" }
 partii-client = { version = "0.2.1", path = "crates/partii-client" }
-partii-net = { version = "0.2.1", path = "crates/partii-net", default-features = false }
+partii-net = { version = "0.2.2", path = "crates/partii-net", default-features = false }
 partii-account = { version = "0.2.1", path = "crates/partii-account" }
 partii-content = { version = "0.2.1", path = "crates/partii-content" }
 partii-server = { version = "0.2.1", path = "crates/partii-server" }

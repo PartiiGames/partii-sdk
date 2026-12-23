@@ -27,6 +27,12 @@
   - Native: **pings and requests no longer queue behind relay bytes.** The session socket keeps text frames (pings, requests, the leave) in their own queue, written before the next relay frame. A host flooding the relay faster than its link used to hold its pings seconds behind the flood, miss the edge's pong, and drop the socket as silent every few seconds.
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
 
+## partii-net 0.2.2 (2026-12-23)
+
+Only `partii-net` moves. Games on 0.2.1 get it with `cargo update -p partii-net`.
+
+- Native: **rooms no longer fail in a game that also uses `partii-client` or `partii-account`.** `ureq` 3.6 (2026-12-05) brings rustls a second crypto provider, and the session socket then panicked at its first connect: the engine stayed offline. A game with a `Cargo.lock` from before that isn't affected. The socket now names its provider.
+
 ## 0.2.1 (2026-11-25)
 
 Every SDK crate moves to 0.2.1. Patch bump: one new `Config` field, on by default.
