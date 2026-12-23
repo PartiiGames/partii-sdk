@@ -12,15 +12,16 @@ use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceCandidateInit, RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionState, RTCSessionDescription, RTCStatsReport, RTCStatsReportEntry,
-    SettingEngineBuilder, StatsSelector,
+    MulticastDnsMode, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceServer, RTCIceTransportPolicy,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, RTCStatsReport,
+    RTCStatsReportEntry, SettingEngineBuilder, StatsSelector,
 };
 
 enum Cmd {
@@ -888,7 +889,7 @@ async fn peer(
     // Each connection has one job (relay-only, or never-relay), so there is
     // nothing better to wait for: accept the first working pair at once.
     // Health is the link's call (pings), so ICE's own timers stay short.
-    let settings = SettingEngineBuilder::default()
+    let mut settings = SettingEngineBuilder::default()
         .with_host_acceptance_min_wait(Some(Duration::ZERO))
         .with_srflx_acceptance_min_wait(Some(Duration::ZERO))
         .with_prflx_acceptance_min_wait(Some(Duration::ZERO))
@@ -899,8 +900,15 @@ async fn peer(
             Some(Duration::from_secs(1)),
         )
         // Check pairs every 50 ms (not 200) so a lost check costs little.
-        .with_ice_connection_attempts(Some(Duration::from_millis(50)), Some(24))
-        .build();
+        .with_ice_connection_attempts(Some(Duration::from_millis(50)), Some(24));
+    // As browsers do: the LAN address goes out as a random `<uuid>.local` name, which only
+    // machines on the same network can look up. The raw address never leaves (cand.rs drops it).
+    if let Some(ip) = lan_ip().filter(|_| !relay_only) {
+        settings = settings
+            .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
+            .with_multicast_dns_local_ip(Some(ip));
+    }
+    let settings = settings.build();
     let pc = match PeerConnectionBuilder::new()
         .with_configuration(config)
         .with_setting_engine(settings)
@@ -1051,6 +1059,13 @@ async fn peer(
     let _ = pc.close().await;
     drop(bridges);
     closed(&io);
+}
+
+/// The address this machine uses towards the internet (no packet is sent).
+fn lan_ip() -> Option<IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
 }
 
 /// Tell the core which candidate pair an open connection selected (types,
