@@ -4,6 +4,8 @@
 //!   data folder), created on first launch with no form. `login` links
 //!   email, Apple, Google, Discord or Steam later: the guest becomes (or
 //!   merges into) that account, and this device signs in to it from then on.
+//!   When the player changes, `take_player_change` says why: a sign-in that ended
+//!   is never a silent switch to the guest.
 //! * **Other calls** (player content, …): `client()` is an API client
 //!   signed in as this player, for any operation in API.md.
 //! * **Entitlements**: which SKUs the player owns. The last answer is cached
@@ -25,7 +27,7 @@
 //! All network work runs on one background thread; the frame never waits.
 //!
 //! ```no_run
-//! use partii_account::{Account, AccountConfig};
+//! use partii_account::{Account, AccountConfig, PlayerChange};
 //! let acct = Account::start(AccountConfig {
 //!     game: "mygame".into(),
 //!     key: Some("pk_mystudio_game_...".into()),
@@ -36,6 +38,9 @@
 //! // each frame / when needed:
 //! if acct.owns("full") == Some(true) { /* unlock */ }
 //! acct.write_save("progress", r#"{"level":3}"#);
+//! if acct.take_player_change() == Some(PlayerChange::SignInEnded) {
+//!     // forget the stored token; show "You've been signed out. Sign in again."
+//! }
 //! acct.track("level_complete", serde_json::json!({ "mission": 3, "secs": 81.5 }));
 //! // on quit:
 //! acct.end_session(std::time::Duration::from_secs(2));
@@ -66,7 +71,8 @@ pub struct AccountConfig {
     /// The game's publishable key.
     pub key: Option<String>,
     /// A player token to use instead of guest sign-in (tests, linked accounts).
-    /// One that has ended (401) falls back to this device's guest, once.
+    /// One that has ended (401) falls back to this device's guest, once; `take_player_change`
+    /// says so.
     pub player_token: Option<String>,
     /// The game's id on partii.
     pub game: String,
@@ -113,6 +119,8 @@ struct State {
     /// Sign-in providers linked to the player ("device" alone: a guest).
     providers: Option<Vec<String>>,
     login: Option<Result<(), String>>,
+    /// Why the player changed, for `take_player_change`.
+    player_change: Option<PlayerChange>,
     /// A "Sign in through Steam" page to open in the browser.
     browser_url: Option<String>,
     /// SKUs owned ("full", …); None until known (fresh install offline).
@@ -151,6 +159,13 @@ struct State {
     items: Option<HashMap<String, i64>>,
 }
 
+impl State {
+    fn is_guest(&self) -> Option<bool> {
+        let providers = self.providers.as_ref()?;
+        Some(providers.iter().all(|p| p == "device"))
+    }
+}
+
 /// A write to a save slot that the platform didn't store (`take_save_error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveError {
@@ -160,6 +175,20 @@ pub struct SaveError {
     /// signed in before it was sent, and one player's progress never goes to another).
     pub code: String,
     pub message: String,
+}
+
+/// Why the player is someone else now (`take_player_change`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlayerChange {
+    /// The player signed in: `login`, in the browser, on the buy sheet, or from the partii launcher.
+    SignedIn,
+    /// The stored `player_token` has ended (signed out elsewhere, or too old), so this device's
+    /// guest plays now. Say so: "You've been signed out. Sign in again."
+    SignInEnded,
+    /// The stored `player_token`'s player is gone, so this device's guest plays now: deleted, or a
+    /// guest that joined an account or was away too long. partii doesn't say which.
+    PlayerGone,
 }
 
 enum Job {
@@ -207,9 +236,9 @@ struct QueuedAchievement {
 
 const DEVICE: &str = "device";
 
-/// The player a token is for (`pt_<claims in base64url>.<signature>`), so what's earned offline has
-/// an owner. Only read, never trusted: the platform checks the token itself.
-fn token_player(token: &str) -> Option<String> {
+/// What a token says about itself (`pt_<claims in base64url>.<signature>`). Only read, never
+/// trusted: the platform checks the token itself.
+fn token_claims(token: &str) -> Option<Value> {
     let claims = token.strip_prefix("pt_")?.split('.').next()?;
     let (mut bytes, mut bits, mut n) = (Vec::new(), 0u32, 0);
     for b in claims.bytes() {
@@ -228,8 +257,22 @@ fn token_player(token: &str) -> Option<String> {
             bytes.push((bits >> n) as u8);
         }
     }
-    let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    claims["pid"].as_str().map(str::to_string)
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The player a token is for, so what's earned offline has an owner.
+fn token_player(token: &str) -> Option<String> {
+    token_claims(token)?["pid"].as_str().map(str::to_string)
+}
+
+/// Why a stored token was refused (401). A guest has no sign-in to end: theirs means they're gone.
+fn why_ended(token: &str, answer: &Value) -> PlayerChange {
+    let guest = token_claims(token).is_some_and(|c| c["g"] == 1);
+    if guest || answer["error"]["reason"] == "player_gone" {
+        PlayerChange::PlayerGone
+    } else {
+        PlayerChange::SignInEnded
+    }
 }
 
 pub struct Account {
@@ -478,6 +521,7 @@ impl Account {
                 let mut wait = 1u64;
                 let mut refused = None;
                 let mut someone_else = false;
+                let mut ended = None;
                 loop {
                     let stored = c.player_token.is_some();
                     let reply = if stored {
@@ -503,8 +547,8 @@ impl Account {
                         }
                         // The stored sign-in ended: this device's guest, once. What the game
                         // wrote meanwhile was the other player's.
-                        Ok((401, _)) if stored => {
-                            c.player_token = None;
+                        Ok((401, v)) if stored => {
+                            ended = c.player_token.take().map(|t| why_ended(&t, &v));
                             someone_else = true;
                             lock(&shared).earner = Some(DEVICE.into());
                             continue;
@@ -531,6 +575,11 @@ impl Account {
                     }
                     return;
                 }
+                // Who played before this start: the stored token's player, else who signed in just now.
+                let before = match ended {
+                    Some(_) => cfg.player_token.as_deref().and_then(token_player),
+                    None => lock(&shared).player_id.clone(),
+                };
                 // Started from the partii launcher: sign in as its player (this
                 // device's guest merges into them). If the ticket is stale or
                 // used, the game just stays the guest.
@@ -565,6 +614,14 @@ impl Account {
                     let mut s = lock(&shared);
                     s.ready = true;
                     s.error = refused.map(|(_, message)| message);
+                    if s.player_id == before {
+                        // The same player after all (a guest's old token, renewed): their writes count.
+                        someone_else = false;
+                    } else if s.is_guest() == Some(false) {
+                        s.player_change = Some(PlayerChange::SignedIn);
+                    } else {
+                        s.player_change = ended;
+                    }
                     new_view(&mut s, someone_else);
                 }
                 for job in rx {
@@ -718,7 +775,9 @@ impl Account {
                                         signed_in(&shared, &v, v["merged"] == true, &ach_path);
                                     after_login(&c, &cfg, &shared, &cache_path);
                                     sync_achievements(&c, &cfg.game, &shared, &ach_path);
-                                    new_view(&mut lock(&shared), someone_else);
+                                    let mut s = lock(&shared);
+                                    new_view(&mut s, someone_else);
+                                    s.player_change = Some(PlayerChange::SignedIn);
                                     Ok(())
                                 }
                                 Ok(v) => Err(v["error"]["message"]
@@ -775,6 +834,7 @@ impl Account {
                             sync_achievements(&c, &cfg.game, &shared, &ach_path);
                             let mut s = lock(&shared);
                             new_view(&mut s, someone_else);
+                            s.player_change = Some(PlayerChange::SignedIn);
                             s.login = Some(Ok(()));
                         }
                     }
@@ -820,10 +880,7 @@ impl Account {
     /// Only a device guest (no email, Steam, … linked)? None until known.
     /// Publishing player content needs a signed-in player.
     pub fn is_guest(&self) -> Option<bool> {
-        lock(&self.st)
-            .providers
-            .as_ref()
-            .map(|p| p.iter().all(|x| x == "device"))
+        lock(&self.st).is_guest()
     }
     /// The providers linked to the player ("device", "steam", "email", …).
     pub fn providers(&self) -> Vec<String> {
@@ -850,6 +907,14 @@ impl Account {
     }
     pub fn take_login(&self) -> Option<Result<(), String>> {
         lock(&self.st).login.take()
+    }
+    /// Why the player changed, once, by the time `ready` is true (the newest, if there were more).
+    /// None at a plain start, as the guest or as the stored player, and while a banned player stays
+    /// who they are (`error` says so). After `SignInEnded` or `PlayerGone`, forget the stored
+    /// `player_token`: started with it again, the game is told again. A game's own sign-out (it
+    /// starts again without a token) is not told: the game did it.
+    pub fn take_player_change(&self) -> Option<PlayerChange> {
+        lock(&self.st).player_change.take()
     }
     /// Hand the platform a purchase made in a platform store, to verify and
     /// unlock the game on every platform: App Store `("appstore",
@@ -1973,7 +2038,14 @@ mod tests {
     /// The device's guest is p_guest; `login` signs in to p_ada with the given `merged`.
     type Cloud = Arc<Mutex<HashMap<String, (i64, Value)>>>;
     fn partii(cloud: Cloud, merged: bool) -> impl Fn(&str, &str, &Value) -> (u16, Value) {
-        let player = |name: &str| json!({ "id": format!("p_{name}"), "providers": ["device"] });
+        let player = |name: &str| {
+            let providers = if name == "ada" {
+                json!(["email"])
+            } else {
+                json!(["device"])
+            };
+            json!({ "id": format!("p_{name}"), "providers": providers })
+        };
         move |call, token, body| {
             let name = token.trim_start_matches("pt_");
             let (method, path) = call.split_once(' ').unwrap();
@@ -2082,6 +2154,7 @@ mod tests {
         until("ready", || a.ready());
         assert_eq!(a.player_token().as_deref(), Some("pt_sam"));
         assert_eq!(a.error().as_deref(), Some("banned"));
+        assert_eq!(a.take_player_change(), None);
         assert_eq!(count(&seen, "POST /v1/players/guest"), 0);
         a.write_save("progress", "{}");
         until("answered", || a.pending_writes() == 0);
@@ -2126,6 +2199,7 @@ mod tests {
         );
         assert!(!a.ready());
         assert!(a.error().is_some());
+        assert_eq!(a.take_player_change(), None);
         a.login("email", json!({}));
         until("login refused", || matches!(a.take_login(), Some(Err(_))));
         let pid = a.buy("hat");
@@ -2238,10 +2312,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_player_change_says_why_once() {
+        // Every stored token is refused with `answer`; the device's guest is p_guest.
+        let start = |name: &str, token: Option<&str>, answer: Value| {
+            let up = partii(Cloud::default(), false);
+            let (edge, _) = fake(move |call, token, body| {
+                if call == "GET /v1/players/me" {
+                    return (401, json!({ "ok": false, "error": answer }));
+                }
+                up(call, token, body)
+            });
+            let (a, dir) = account(name, edge, token);
+            a.write_save("progress", "{}");
+            until("ready", || a.ready() && a.pending_writes() == 0);
+            let _ = std::fs::remove_dir_all(dir);
+            a
+        };
+        let (ada, sam) = (
+            token_for("p_ada"),
+            claims_token(json!({"pid": "p_sam", "g": 1})),
+        );
+        let gone = json!({ "code": "unauthorized", "reason": "player_gone" });
+        for (token, answer, why) in [
+            (
+                &ada,
+                json!({ "code": "signed_out" }),
+                PlayerChange::SignInEnded,
+            ),
+            (
+                &ada,
+                json!({ "code": "switched_player" }),
+                PlayerChange::SignInEnded,
+            ),
+            (
+                &ada,
+                json!({ "code": "unauthorized", "reason": "session_expired" }),
+                PlayerChange::SignInEnded,
+            ),
+            (
+                &ada,
+                json!({ "code": "unauthorized" }),
+                PlayerChange::SignInEnded,
+            ),
+            (&ada, gone, PlayerChange::PlayerGone),
+            // A guest was never signed in, so was never signed out.
+            (
+                &sam,
+                json!({ "code": "unauthorized", "reason": "session_expired" }),
+                PlayerChange::PlayerGone,
+            ),
+        ] {
+            let a = start("why", Some(token), answer);
+            assert_eq!(a.player_id().as_deref(), Some("p_guest"));
+            assert_eq!(a.take_player_change(), Some(why));
+            assert_eq!(a.take_player_change(), None);
+        }
+        // A plain guest; so are a restart after the switch and one after the game's own sign-out.
+        let a = start("plain", None, json!({}));
+        assert_eq!(a.take_player_change(), None);
+        // This device's guest with an old token: renewed, the same player, and the write is theirs.
+        let a = start(
+            "renewed",
+            Some(&token_for("p_guest")),
+            json!({ "code": "unauthorized", "reason": "session_expired" }),
+        );
+        assert_eq!(a.take_player_change(), None);
+        assert_eq!(a.take_save_error(), None);
+        assert_eq!(a.read_save("progress").as_deref(), Some("{}"));
+        // A sign-in says so, over an older reason nobody took.
+        let a = start("again", Some(&ada), json!({ "code": "signed_out" }));
+        a.login("email", json!({}));
+        until("login", || a.take_login() == Some(Ok(())));
+        assert_eq!(a.take_player_change(), Some(PlayerChange::SignedIn));
+        assert_eq!(a.take_player_change(), None);
+    }
+
     /// A token for this player, as the platform makes them.
     fn token_for(player: &str) -> String {
+        claims_token(json!({ "pid": player, "exp": 1 }))
+    }
+
+    fn claims_token(claims: Value) -> String {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let claims = json!({ "pid": player, "exp": 1 }).to_string();
+        let claims = claims.to_string();
         let mut out = String::from("pt_");
         for c in claims.as_bytes().chunks(3) {
             let n = c.iter().fold(0u32, |n, b| (n << 8) | *b as u32) << (8 * (3 - c.len()));

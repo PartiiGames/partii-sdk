@@ -2,7 +2,15 @@
 
 ## 0.3.0 (not published yet)
 
-Every SDK crate moves to 0.3.0, `partii-account` included (its changes are in 0.2.2, below), as is the TLS fix of `partii-net` 0.2.2. A minor bump because the `partii-net` `Action` enum has a new variant, `PostLeave`: a driver that matches on it needs one more arm. Games that use `Engine` or `WebEngine` need no change.
+Every SDK crate moves to 0.3.0, `partii-account` included (it also has everything in its 0.2.2, below), as is the TLS fix of `partii-net` 0.2.2. A minor bump because the `partii-net` `Action` enum has a new variant, `PostLeave`: a driver that matches on it needs one more arm. Games that use `Engine` or `WebEngine` need no change.
+
+- `partii-account`: **a sign-in that ended is no longer a silent switch to the guest.** `take_player_change` says once why the player changed (`PlayerChange`), by the time `ready` is true. Nothing at a plain start.
+  - `SignInEnded`: the stored `player_token` has ended (401), so this device's guest plays now. Forget the token, and show for example "You've been signed out. Sign in again."
+  - `PlayerGone`: the stored token's player no longer exists: deleted, or a guest that joined an account or was away too long. Partii doesn't say which.
+  - `SignedIn`: `login`, a browser sign-in, the buy sheet or the partii launcher.
+  - A banned player (403) stays the player, and `error` says so: no change is told. A game's own sign-out isn't told either.
+  - An old guest token that this device's guest replaces with a new one is the same player: nothing is told, and what the game saved meanwhile is kept (it used to fail with `player_changed`).
+- `bevy_partii`: the same as a message, `PlayerChanged(PlayerChange)`. The plugin takes it from the account, so read the message, not `take_player_change`.
 
 - `partii-net` (web): **a page without WebRTC goes straight to the WebSocket relay.** No `RTCPeerConnection` (a browser or runtime with WebRTC switched off, such as Partii Runtime while its host candidates carry the LAN address), or a constructor that throws: the engine is relay only from that moment, with no retry loop and no wait on an ICE timeout (play was already on the relay, which opens the moment both peers are in the room). It logs once to the console why.
   - **Peers stop offering.** An engine without WebRTC tells each peer (`signal` data `{"pc": "none"}`, which older engines ignore), so theirs drop their WebRTC paths to it instead of offering every few seconds; their links to everyone else are unchanged.

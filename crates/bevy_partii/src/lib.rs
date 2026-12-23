@@ -26,7 +26,7 @@
 //!   on partii-host; frames arrive as [`SeatMessage`]s.
 //! - **[`PartiiAccount`]** (feature `account`): guest sign-in, ownership,
 //!   saves, checkout and achievements; new unlocks arrive as
-//!   [`AchievementUnlocked`] messages.
+//!   [`AchievementUnlocked`] messages, and why the player changed as [`PlayerChanged`].
 
 use bevy_app::{App, Plugin, PreUpdate};
 use bevy_ecs::prelude::*;
@@ -108,6 +108,7 @@ impl Plugin for PartiiPlugin {
         #[cfg(feature = "account")]
         {
             app.add_message::<AchievementUnlocked>()
+                .add_message::<PlayerChanged>()
                 .add_systems(PreUpdate, pump_account);
             if let Some(dir) = &self.data_dir {
                 let acct = partii_account::Account::start(partii_account::AccountConfig {
@@ -305,11 +306,22 @@ impl std::ops::Deref for PartiiAccount {
 #[derive(Message, Debug, Clone)]
 pub struct AchievementUnlocked(pub String);
 
+/// The player is someone else now, and why: on `SignInEnded`, show "You've been signed out. Sign in again."
 #[cfg(feature = "account")]
-fn pump_account(acct: Option<Res<PartiiAccount>>, mut out: MessageWriter<AchievementUnlocked>) {
-    if let Some(a) = acct {
-        for id in a.take_unlocked() {
-            out.write(AchievementUnlocked(id));
-        }
+#[derive(Message, Debug, Clone, Copy)]
+pub struct PlayerChanged(pub partii_account::PlayerChange);
+
+#[cfg(feature = "account")]
+fn pump_account(
+    acct: Option<Res<PartiiAccount>>,
+    mut unlocked: MessageWriter<AchievementUnlocked>,
+    mut changed: MessageWriter<PlayerChanged>,
+) {
+    let Some(a) = acct else { return };
+    for id in a.take_unlocked() {
+        unlocked.write(AchievementUnlocked(id));
+    }
+    if let Some(why) = a.take_player_change() {
+        changed.write(PlayerChanged(why));
     }
 }
