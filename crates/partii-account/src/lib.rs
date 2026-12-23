@@ -10,7 +10,8 @@
 //!   for a week, so a paid game stays unlocked offline.
 //! * **Cloud saves**: named JSON slots. Reads come from a local mirror;
 //!   writes queue. When another device wrote first, the game's merge
-//!   function combines both copies and the write is retried.
+//!   function combines both copies and the write is retried. A write that
+//!   wasn't stored says so: `take_save_error`.
 //! * **Checkout**: a store URL to open in the browser; `refresh` afterwards.
 //! * **The partii launcher**: started from it (PARTII_LAUNCH_TICKET set), the
 //!   game signs in as the launcher's player by itself; see
@@ -65,6 +66,7 @@ pub struct AccountConfig {
     /// The game's publishable key.
     pub key: Option<String>,
     /// A player token to use instead of guest sign-in (tests, linked accounts).
+    /// One that has ended (401) falls back to this device's guest, once.
     pub player_token: Option<String>,
     /// The game's id on partii.
     pub game: String,
@@ -123,6 +125,16 @@ struct State {
     error: Option<String>,
     /// Writes queued and not yet answered by the platform.
     pending: usize,
+    /// Writes that weren't stored, for `take_save_error` (the newest per slot).
+    save_errors: Vec<SaveError>,
+    /// Goes up each time a player's saves were fetched whole (at launch, after a sign-in).
+    /// A write the game made in an earlier view never saw them, so it goes out as a conflict
+    /// to merge, not over them.
+    view: u64,
+    /// The first view of the player who plays now: an earlier write is another player's.
+    view_from: u64,
+    /// Whose an achievement earned now is (`QueuedAchievement::player`), signed in or not yet.
+    earner: Option<String>,
     /// Achievement ids unlocked (as partii has them, plus this session's).
     achieved: std::collections::HashSet<String>,
     /// Achievements partii just confirmed as newly unlocked, for `take_unlocked`.
@@ -139,10 +151,23 @@ struct State {
     items: Option<HashMap<String, i64>>,
 }
 
+/// A write to a save slot that the platform didn't store (`take_save_error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveError {
+    pub slot: String,
+    /// The platform's error code ("unauthorized", "banned", "account_needed", …), or "network",
+    /// "conflict" (other devices kept writing), "bad_json", or "player_changed" (someone else
+    /// signed in before it was sent, and one player's progress never goes to another).
+    pub code: String,
+    pub message: String,
+}
+
 enum Job {
     Write {
         slot: String,
         contents: String,
+        /// `State::view` when the game wrote it.
+        view: u64,
     },
     Refresh,
     Checkout,
@@ -150,8 +175,9 @@ enum Job {
     Receipt(Value),
     /// Carries a sender for the poller, held only while it polls.
     SteamBrowser(Sender<Job>),
-    /// Signed in elsewhere (the browser poller): use this token from now on.
-    SignedIn(String),
+    /// Signed in elsewhere (the browser poller, the buy sheet): the sign-in's answer, and
+    /// whether the player until now merged into that account.
+    SignedIn(Value, bool),
     /// An unlock or progress, already on disk: send what's queued.
     Achievements,
     /// Listen for a purchase of this game until then (the buy screen is open).
@@ -173,6 +199,37 @@ struct QueuedAchievement {
     id: String,
     progress: Option<u64>,
     at: u64,
+    /// Who earned it: a player id, or `DEVICE` for this device's guest before its first answer.
+    /// None (queued by an older version): whoever signs in next.
+    #[serde(default)]
+    player: Option<String>,
+}
+
+const DEVICE: &str = "device";
+
+/// The player a token is for (`pt_<claims in base64url>.<signature>`), so what's earned offline has
+/// an owner. Only read, never trusted: the platform checks the token itself.
+fn token_player(token: &str) -> Option<String> {
+    let claims = token.strip_prefix("pt_")?.split('.').next()?;
+    let (mut bytes, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for b in claims.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | v as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            bytes.push((bits >> n) as u8);
+        }
+    }
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims["pid"].as_str().map(str::to_string)
 }
 
 pub struct Account {
@@ -272,13 +329,61 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Keep what a sign-in answer says about the player.
-fn signed_in(st: &Mutex<State>, v: &Value) {
+/// An error answer's code and message.
+fn refusal(v: &Value) -> (String, String) {
+    let text = |k: &str, or: &str| v["error"][k].as_str().unwrap_or(or).to_string();
+    (text("code", "refused"), text("message", "refused"))
+}
+
+/// A JSON call with its HTTP status. A credential this client doesn't have is a 401 too.
+fn call(c: &Client, id: &str, body: Option<Value>) -> Result<(u16, Value), String> {
+    let op = partii_client::op(id).ok_or("no such operation")?;
+    match c.call(op, &Default::default(), body.as_ref(), None, false) {
+        Ok(partii_client::Reply::Json { status, body }) => Ok((status, body)),
+        Ok(partii_client::Reply::Bytes { status, .. }) => Err(format!("{id}: status {status}")),
+        Err(e) if e.code == "unauthorized" => Ok((
+            401,
+            json!({ "error": { "code": e.code, "message": e.message } }),
+        )),
+        Err(e) => Err(e.message),
+    }
+}
+
+/// Keep what a sign-in answer says about the player. Someone else than before: nothing of the
+/// last player's stays, unless they merged into this one (then the saves are this player's too).
+/// Only the worker calls it, together with changing its token. True: someone else, not merged.
+fn signed_in(st: &Mutex<State>, v: &Value, merged: bool, queue: &Path) -> bool {
     let mut s = lock(st);
+    let new = v["player"]["id"].as_str();
+    let changed = new.is_some() && s.player_id.is_some() && s.player_id.as_deref() != new;
+    if changed {
+        for (rev, text) in s.saves.values_mut() {
+            // The revs were the last player's.
+            *rev = 0;
+            if !merged {
+                *text = "null".into();
+            }
+        }
+        if !merged {
+            s.items = None;
+            s.achieved.clear();
+            s.newly.clear();
+        }
+    }
     if let Some(t) = v["player_token"].as_str() {
         s.player_token = Some(t.to_string());
     }
-    if let Some(id) = v["player"]["id"].as_str() {
+    if let Some(id) = new {
+        // What the player until now earned goes along with them: a guest who got an id or merged.
+        // Someone else's stays queued for when they are back.
+        let before = s.earner.replace(id.to_string());
+        let mut q = read_queue(queue);
+        for a in &mut q {
+            if a.player.is_none() || (!(changed && !merged) && a.player == before) {
+                a.player = Some(id.to_string());
+            }
+        }
+        write_queue(queue, &q);
         s.player_id = Some(id.to_string());
     }
     if let Some(p) = v["player"]["providers"].as_array() {
@@ -287,6 +392,15 @@ fn signed_in(st: &Mutex<State>, v: &Value) {
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect(),
         );
+    }
+    changed && !merged
+}
+
+/// The player's saves are fetched: what the game writes from here on has seen them.
+fn new_view(s: &mut State, someone_else: bool) {
+    s.view += 1;
+    if someone_else {
+        s.view_from = s.view;
     }
 }
 
@@ -318,6 +432,10 @@ impl Account {
             .data_dir
             .join(format!("partii-achievements-{}.json", slot_for(&cfg.game)));
         let ach_path = achievements_path.clone();
+        lock(&st).earner = match &cfg.player_token {
+            Some(token) => token_player(token),
+            None => Some(DEVICE.into()),
+        };
         // Offline: last week's entitlements still unlock.
         if let Some(c) = std::fs::read_to_string(&cache_path)
             .ok()
@@ -358,31 +476,60 @@ impl Account {
                 };
                 // Sign in (retrying while offline), then the first fetch.
                 let mut wait = 1u64;
-                while c.player_token.is_none() {
-                    let device = device_id(&cfg.data_dir);
-                    match c.json(
-                        "playersGuest",
-                        &[],
-                        Some(json!({ "device_id": device, "display_name": cfg.display_name })),
-                    ) {
-                        Ok(v) if v["ok"] == true => {
-                            c.player_token = v["player_token"].as_str().map(str::to_string);
-                            signed_in(&shared, &v);
+                let mut refused = None;
+                let mut someone_else = false;
+                loop {
+                    let stored = c.player_token.is_some();
+                    let reply = if stored {
+                        call(&c, "playersMe", None)
+                    } else {
+                        let device = device_id(&cfg.data_dir);
+                        call(
+                            &c,
+                            "playersGuest",
+                            Some(json!({ "device_id": device, "display_name": cfg.display_name })),
+                        )
+                    };
+                    let problem = match reply {
+                        Ok((_, v)) if v["ok"] == true => {
+                            if !stored {
+                                c.player_token = v["player_token"].as_str().map(str::to_string);
+                            }
+                            if c.player_token.is_some() {
+                                signed_in(&shared, &v, false, &ach_path);
+                                break;
+                            }
+                            "sign-in refused".to_string()
                         }
-                        Ok(v) => {
-                            lock(&shared).error = Some(
-                                v["error"]["message"]
-                                    .as_str()
-                                    .unwrap_or("sign-in refused")
-                                    .to_string(),
-                            )
+                        // The stored sign-in ended: this device's guest, once. What the game
+                        // wrote meanwhile was the other player's.
+                        Ok((401, _)) if stored => {
+                            c.player_token = None;
+                            someone_else = true;
+                            lock(&shared).earner = Some(DEVICE.into());
+                            continue;
                         }
-                        Err(e) => lock(&shared).error = Some(e.message),
+                        // Refused, and asking again won't help. 401: the key is missing or revoked.
+                        // 403 (banned, …): a stored player stays this player, never a guest.
+                        Ok((401 | 403, v)) => {
+                            refused = Some(refusal(&v));
+                            break;
+                        }
+                        Ok((_, v)) => refusal(&v).1,
+                        Err(message) => message,
+                    };
+                    lock(&shared).error = Some(problem);
+                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                    wait = (wait * 2).min(30);
+                }
+                if c.player_token.is_none() {
+                    // No sign-in, no Partii: the game plays on, and whatever it asks fails at once.
+                    let (code, message) = refused.unwrap_or_default();
+                    lock(&shared).error = Some(message.clone());
+                    for job in rx {
+                        refuse(job, &shared, &code, &message);
                     }
-                    if c.player_token.is_none() {
-                        std::thread::sleep(std::time::Duration::from_secs(wait));
-                        wait = (wait * 2).min(30);
-                    }
+                    return;
                 }
                 // Started from the partii launcher: sign in as its player (this
                 // device's guest merges into them). If the ticket is stale or
@@ -398,14 +545,15 @@ impl Account {
                                 .as_str()
                                 .map(str::to_string)
                                 .or(c.player_token.take());
-                            signed_in(&shared, &v);
+                            someone_else |= signed_in(&shared, &v, v["merged"] == true, &ach_path);
+                            refused = None;
                         }
                     }
                 }
                 lock(&shared).player_token = c.player_token.clone();
                 if lock(&shared).providers.is_none() {
                     if let Ok(v) = c.json("playersMe", &[], None) {
-                        signed_in(&shared, &v);
+                        signed_in(&shared, &v, false, &ach_path);
                     }
                 }
                 refresh(&c, &cfg.game, &shared, &cache_path);
@@ -416,7 +564,8 @@ impl Account {
                 {
                     let mut s = lock(&shared);
                     s.ready = true;
-                    s.error = None;
+                    s.error = refused.map(|(_, message)| message);
+                    new_view(&mut s, someone_else);
                 }
                 for job in rx {
                     match job {
@@ -477,9 +626,8 @@ impl Account {
                                     ) {
                                         if v["player"]["id"].as_str() == Some(to.as_str()) {
                                             if let Some(t) = v["player_token"].as_str() {
-                                                signed_in(&st, &v);
                                                 c.player_token = Some(t.to_string());
-                                                let _ = jobs.send(Job::SignedIn(t.to_string()));
+                                                let _ = jobs.send(Job::SignedIn(v.clone(), true));
                                             }
                                         }
                                     }
@@ -514,10 +662,29 @@ impl Account {
                                 std::thread::spawn(move || watch_purchase(&c, &game, &st, &cache));
                             }
                         }
-                        Job::Write { slot, contents } => {
-                            write_save(&c, &cfg, &shared, &slot, contents);
-                            let mut s = lock(&shared);
-                            s.pending = s.pending.saturating_sub(1);
+                        Job::Write {
+                            slot,
+                            contents,
+                            view,
+                        } => {
+                            let mine = {
+                                let mut s = lock(&shared);
+                                if view < s.view {
+                                    if let Some(save) = s.saves.get_mut(&slot) {
+                                        save.0 = 0;
+                                    }
+                                }
+                                view >= s.view_from
+                            };
+                            let done = if mine {
+                                write_save(&c, &cfg, &shared, &slot, contents)
+                            } else {
+                                Err((
+                                    "player_changed".into(),
+                                    "another player signed in before this was saved".into(),
+                                ))
+                            };
+                            wrote(&shared, slot, done);
                         }
                         Job::Checkout => {
                             let out = match c.json(
@@ -547,9 +714,11 @@ impl Account {
                             let out = match c.json("playersLogin", &[], Some(body)) {
                                 Ok(v) if v["ok"] == true => {
                                     c.player_token = v["player_token"].as_str().map(str::to_string);
-                                    signed_in(&shared, &v);
+                                    let someone_else =
+                                        signed_in(&shared, &v, v["merged"] == true, &ach_path);
                                     after_login(&c, &cfg, &shared, &cache_path);
                                     sync_achievements(&c, &cfg.game, &shared, &ach_path);
+                                    new_view(&mut lock(&shared), someone_else);
                                     Ok(())
                                 }
                                 Ok(v) => Err(v["error"]["message"]
@@ -599,11 +768,14 @@ impl Account {
                                 Err(e) => lock(&shared).login = Some(Err(e.message)),
                             }
                         }
-                        Job::SignedIn(token) => {
-                            c.player_token = Some(token);
+                        Job::SignedIn(v, merged) => {
+                            c.player_token = v["player_token"].as_str().map(str::to_string);
+                            let someone_else = signed_in(&shared, &v, merged, &ach_path);
                             after_login(&c, &cfg, &shared, &cache_path);
                             sync_achievements(&c, &cfg.game, &shared, &ach_path);
-                            lock(&shared).login = Some(Ok(()));
+                            let mut s = lock(&shared);
+                            new_view(&mut s, someone_else);
+                            s.login = Some(Ok(()));
                         }
                     }
                 }
@@ -621,7 +793,8 @@ impl Account {
         }
     }
 
-    /// Signed in and the first fetch is done.
+    /// Signed in and the first fetch is done. It stays false while offline, and for good when the
+    /// game's key is missing or revoked (`error` says so): never hold the game up on it.
     pub fn ready(&self) -> bool {
         lock(&self.st).ready
     }
@@ -812,14 +985,20 @@ impl Account {
     pub fn save_rev(&self, slot: &str) -> i64 {
         lock(&self.st).saves.get(slot).map(|(r, _)| *r).unwrap_or(0)
     }
-    /// Queue a write of JSON text (it is stored as parsed JSON) to a slot.
+    /// Queue a write of JSON text (it is stored as parsed JSON) to a slot. True: queued, not
+    /// stored yet. If it can't be stored, `take_save_error` says why.
     pub fn write_save(&self, slot: &str, contents: &str) -> bool {
-        lock(&self.st).pending += 1;
+        let view = {
+            let mut s = lock(&self.st);
+            s.pending += 1;
+            s.view
+        };
         let ok = self
             .jobs
             .send(Job::Write {
                 slot: slot.to_string(),
                 contents: contents.to_string(),
+                view,
             })
             .is_ok();
         if !ok {
@@ -828,11 +1007,18 @@ impl Account {
         }
         ok
     }
-    /// Writes not yet stored by the platform. Wait for 0 (briefly) before
-    /// quitting if a save must not be lost; writes made offline wait for
-    /// sign-in.
+    /// Writes the platform hasn't answered yet. Wait for 0 (briefly) before
+    /// quitting if a save must not be lost, then check `take_save_error`;
+    /// writes made offline at launch wait for sign-in.
     pub fn pending_writes(&self) -> usize {
         lock(&self.st).pending
+    }
+    /// A write that wasn't stored, once each (the newest per slot; a later write of
+    /// the slot that is stored clears it). It isn't sent again: keep the progress on
+    /// this device and write it again later.
+    pub fn take_save_error(&self) -> Option<SaveError> {
+        let mut s = lock(&self.st);
+        (!s.save_errors.is_empty()).then(|| s.save_errors.remove(0))
     }
 
     /// Record an event: a name like "level_complete" ([a-z][a-z0-9_.]*)
@@ -862,7 +1048,8 @@ impl Account {
     }
     /// Unlock an achievement (its id from `partii achievements set`). Safe to
     /// call every time it's earned: it's sent once, queued on disk while
-    /// offline, and `achieved` is true at once.
+    /// offline, and `achieved` is true at once. It stays the player's who earned
+    /// it: if someone else signs in first, it waits until they are back.
     pub fn unlock_achievement(&self, id: &str) {
         self.queue_achievement(id, None);
     }
@@ -882,11 +1069,15 @@ impl Account {
                 s.achieved.insert(id.to_string());
             }
             let mut q = read_queue(&self.achievements_path);
-            q.retain(|a| !(a.id == id && progress.is_some() && a.progress.is_some()));
+            let player = s.earner.clone();
+            q.retain(|a| {
+                !(a.id == id && a.player == player && progress.is_some() && a.progress.is_some())
+            });
             q.push(QueuedAchievement {
                 id: id.to_string(),
                 progress,
                 at: now_ms(),
+                player,
             });
             write_queue(&self.achievements_path, &q);
         }
@@ -924,7 +1115,7 @@ fn write_queue(path: &Path, q: &[QueuedAchievement]) {
     }
 }
 
-/// Send queued achievements in order. Answered ones leave the queue (refusals
+/// Send this player's queued achievements in order. Answered ones leave the queue (refusals
 /// too: an id the game doesn't define won't start working by retrying); a
 /// network failure keeps the rest for later.
 fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
@@ -932,7 +1123,12 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
         return;
     }
     loop {
-        let Some(a) = read_queue(path).first().cloned() else {
+        let next = {
+            let s = lock(st);
+            let mut q = read_queue(path).into_iter();
+            q.find(|a| a.player.is_some() && a.player == s.player_id)
+        };
+        let Some(a) = next else {
             return;
         };
         let mut body = json!({ "at": a.at });
@@ -958,7 +1154,10 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
         }
         // The game may have queued more meanwhile: drop just the one sent.
         let mut q = read_queue(path);
-        if let Some(i) = q.iter().position(|d| d.id == a.id && d.at == a.at) {
+        if let Some(i) = q
+            .iter()
+            .position(|d| d.id == a.id && d.at == a.at && d.player == a.player)
+        {
             q.remove(i);
         }
         write_queue(path, &q);
@@ -1008,10 +1207,10 @@ fn poll_browser_login(c: Client, poll: String, st: Arc<Mutex<State>>, jobs: Send
         match v["status"].as_str() {
             Some("pending") => continue,
             Some("done") => {
-                signed_in(&st, &v);
                 lock(&st).browser_url = None;
-                if let Some(t) = v["player_token"].as_str() {
-                    let _ = jobs.send(Job::SignedIn(t.to_string()));
+                if v["player_token"].is_string() {
+                    let merged = v["merged"] == true;
+                    let _ = jobs.send(Job::SignedIn(v, merged));
                 }
                 return;
             }
@@ -1029,6 +1228,9 @@ fn fetch(c: &Client, game: &str, st: &Mutex<State>, slot: &str) {
             let rev = v["save"]["rev"].as_i64().unwrap_or(0);
             let text = serde_json::to_string(&v["save"]["data"]).unwrap_or_default();
             lock(st).saves.insert(slot.to_string(), (rev, text));
+        } else if v["error"]["code"] == "not_found" {
+            // This player has nothing in the slot, whatever was shown before.
+            lock(st).saves.insert(slot.to_string(), (0, "null".into()));
         }
     }
 }
@@ -1089,11 +1291,54 @@ fn refresh(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
     }
 }
 
+/// A job asked of an account that can't sign in: its answer, at once.
+fn refuse(job: Job, st: &Mutex<State>, code: &str, message: &str) {
+    let (code, message) = (code.to_string(), message.to_string());
+    match job {
+        Job::Write { slot, .. } => wrote(st, slot, Err((code, message))),
+        Job::Login(_) | Job::SteamBrowser(_) => lock(st).login = Some(Err(message)),
+        Job::Checkout => lock(st).checkout = Some(Err(message)),
+        Job::Receipt(_) => lock(st).receipt = Some(Err((code, message))),
+        Job::Buy {
+            item, purchase_id, ..
+        } => lock(st).buys.push(BuyOutcome {
+            purchase_id,
+            item,
+            status: BuyStatus::Failed(message),
+        }),
+        Job::Refresh
+        | Job::SignedIn(..)
+        | Job::Achievements
+        | Job::WatchPurchase(_)
+        | Job::Items => {}
+    }
+}
+
+/// A queued write is answered: stored, or kept for `take_save_error`.
+fn wrote(st: &Mutex<State>, slot: String, done: Result<(), (String, String)>) {
+    let mut s = lock(st);
+    s.pending = s.pending.saturating_sub(1);
+    s.save_errors.retain(|e| e.slot != slot);
+    if let Err((code, message)) = done {
+        s.save_errors.push(SaveError {
+            slot,
+            code,
+            message,
+        });
+    }
+}
+
 /// Write a save; on a conflict, merge with the newer copy and write again.
-fn write_save(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str, contents: String) {
-    let Ok(mut data) = serde_json::from_str::<Value>(&contents) else {
-        return;
-    };
+/// Err: the (code, message) of why it wasn't stored.
+fn write_save(
+    c: &Client,
+    cfg: &AccountConfig,
+    st: &Mutex<State>,
+    slot: &str,
+    contents: String,
+) -> Result<(), (String, String)> {
+    let mut data = serde_json::from_str::<Value>(&contents)
+        .map_err(|e| ("bad_json".to_string(), e.to_string()))?;
     let game = cfg.game.as_str();
     for _ in 0..3 {
         let base = lock(st).saves.get(slot).map(|(r, _)| *r).unwrap_or(0);
@@ -1108,7 +1353,7 @@ fn write_save(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str, co
                     slot.to_string(),
                     (rev, serde_json::to_string(&data).unwrap_or_default()),
                 );
-                return;
+                return Ok(());
             }
             Ok(v) if v["error"]["code"] == "conflict" => {
                 let theirs = &v["theirs"];
@@ -1126,9 +1371,14 @@ fn write_save(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str, co
                     data = merged;
                 }
             }
-            _ => return,
+            Ok(v) => return Err(refusal(&v)),
+            Err(e) => return Err((e.code.to_string(), e.message)),
         }
     }
+    Err((
+        "conflict".into(),
+        "the save kept changing on another device".into(),
+    ))
 }
 
 /// A merge that unions two JSON objects (this device's keys win). Handy
@@ -1664,5 +1914,502 @@ mod tests {
             json!({"a":1,"b":2,"c":3})
         );
         assert_eq!(merge_objects("s", "[1]", "{}"), None);
+    }
+
+    /// A stand-in for partii: `answer(call, token, body)` gives each reply, where call is "METHOD /path".
+    /// Every call is kept as "METHOD /path token".
+    fn fake(
+        answer: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let (mut len, mut token) = (0, "-".to_string());
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    } else if lower.starts_with("authorization: bearer ") {
+                        token = h[22..].trim().to_string();
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let mut words = line.split([' ', '?']);
+                let call = format!(
+                    "{} {}",
+                    words.next().unwrap_or(""),
+                    words.next().unwrap_or("")
+                );
+                log.lock().unwrap().push(format!("{call} {token}"));
+                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let (status, reply) = answer(&call, &token, &body);
+                let b = reply.to_string();
+                let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            }
+        });
+        (addr, seen)
+    }
+
+    fn no(status: u16, code: &str) -> (u16, Value) {
+        (
+            status,
+            json!({ "ok": false, "error": { "code": code, "message": code } }),
+        )
+    }
+
+    /// Players whose tokens are "pt_<name>" and whose saves live in `cloud` (player/slot → rev, data).
+    /// The device's guest is p_guest; `login` signs in to p_ada with the given `merged`.
+    type Cloud = Arc<Mutex<HashMap<String, (i64, Value)>>>;
+    fn partii(cloud: Cloud, merged: bool) -> impl Fn(&str, &str, &Value) -> (u16, Value) {
+        let player = |name: &str| json!({ "id": format!("p_{name}"), "providers": ["device"] });
+        move |call, token, body| {
+            let name = token.trim_start_matches("pt_");
+            let (method, path) = call.split_once(' ').unwrap();
+            if token == "pt_ended" && path != "/v1/players/guest" {
+                return no(401, "unauthorized");
+            }
+            match path {
+                "/v1/players/guest" => (
+                    200,
+                    json!({ "ok": true, "player": player("guest"), "player_token": "pt_guest" }),
+                ),
+                "/v1/players/me" => (200, json!({ "ok": true, "player": player(name) })),
+                "/v1/players/login" => (
+                    200,
+                    json!({ "ok": true, "player": player("ada"), "player_token": "pt_ada", "merged": merged }),
+                ),
+                p if p.starts_with("/v1/saves/") => {
+                    let slot = format!("p_{name}/{}", p.rsplit('/').next().unwrap());
+                    let mut cloud = cloud.lock().unwrap();
+                    let now = cloud.get(&slot).cloned();
+                    let view = |s: &(i64, Value)| json!({ "rev": s.0, "data": s.1 });
+                    if method == "GET" {
+                        return match &now {
+                            Some(s) => (200, json!({ "ok": true, "save": view(s) })),
+                            None => no(404, "not_found"),
+                        };
+                    }
+                    let rev = now.as_ref().map_or(0, |s| s.0);
+                    if body["base_rev"] != json!(rev) {
+                        let mut c = no(409, "conflict");
+                        c.1["theirs"] = now.as_ref().map_or(Value::Null, view);
+                        return c;
+                    }
+                    cloud.insert(slot, (rev + 1, body["data"].clone()));
+                    (200, json!({ "ok": true, "save": { "rev": rev + 1 } }))
+                }
+                _ => (
+                    200,
+                    json!({ "ok": true, "entitlements": [], "achievements": [], "items": [] }),
+                ),
+            }
+        }
+    }
+
+    fn account(name: &str, edge: String, token: Option<&str>) -> (Account, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("partii-account-{name}-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Account::start(AccountConfig {
+            edge,
+            key: Some("pk_x".into()),
+            player_token: token.map(str::to_string),
+            game: "g".into(),
+            data_dir: dir.clone(),
+            slots: vec!["progress".into()],
+            merge: Some(merge_objects),
+            analytics: false,
+            ..AccountConfig::default()
+        });
+        (a, dir)
+    }
+
+    fn until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn count(seen: &Mutex<Vec<String>>, call: &str) -> usize {
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|l| l.starts_with(call)).count()
+    }
+
+    #[test]
+    fn an_ended_stored_token_becomes_the_guest_once() {
+        let cloud = Cloud::default();
+        let (edge, seen) = fake(partii(cloud.clone(), false));
+        let (a, dir) = account("ended", edge, Some("pt_ended"));
+        // Written as the player whose sign-in turns out to have ended: never the guest's.
+        a.write_save("progress", r#"{"coins":99}"#);
+        until("ready", || a.ready());
+        assert_eq!(a.player_id().as_deref(), Some("p_guest"));
+        assert_eq!(a.player_token().as_deref(), Some("pt_guest"));
+        assert_eq!(count(&seen, "GET /v1/players/me pt_ended"), 1);
+        assert_eq!(count(&seen, "POST /v1/players/guest -"), 1);
+        a.write_save("other", r#"{"coins":1}"#);
+        until("writes answered", || a.pending_writes() == 0);
+        // (The write may also have been queued after the answer: then it's the guest's own.)
+        if let Some(e) = a.take_save_error() {
+            assert_eq!(
+                (e.slot.as_str(), e.code.as_str()),
+                ("progress", "player_changed")
+            );
+            assert!(!cloud.lock().unwrap().contains_key("p_guest/progress"));
+        }
+        assert_eq!(a.read_save("other").as_deref(), Some(r#"{"coins":1}"#));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stored_token_is_kept_when_banned_or_while_partii_is_down() {
+        // 403: still this player, and no guest to get around it.
+        let (edge, seen) = fake(|_, _, _| no(403, "banned"));
+        let (a, dir) = account("banned", edge, Some("pt_sam"));
+        until("ready", || a.ready());
+        assert_eq!(a.player_token().as_deref(), Some("pt_sam"));
+        assert_eq!(a.error().as_deref(), Some("banned"));
+        assert_eq!(count(&seen, "POST /v1/players/guest"), 0);
+        a.write_save("progress", "{}");
+        until("answered", || a.pending_writes() == 0);
+        assert_eq!(a.take_save_error().unwrap().code, "banned");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A 500 first, then fine again: the write waited, is theirs, and merges with the save
+        // the game hadn't seen when it wrote.
+        let cloud = Cloud::default();
+        let sam = (3, json!({"hat":"red"}));
+        cloud.lock().unwrap().insert("p_sam/progress".into(), sam);
+        let (up, down) = (partii(cloud.clone(), false), Mutex::new(true));
+        let (edge, seen) = fake(move |call, token, body| {
+            if std::mem::take(&mut *down.lock().unwrap()) {
+                return no(500, "internal");
+            }
+            up(call, token, body)
+        });
+        let (a, dir) = account("down", edge, Some("pt_sam"));
+        a.write_save("progress", r#"{"coins":5}"#);
+        until("ready", || a.ready() && a.pending_writes() == 0);
+        assert_eq!(a.player_id().as_deref(), Some("p_sam"));
+        assert_eq!(
+            cloud.lock().unwrap()["p_sam/progress"].1,
+            json!({"coins":5,"hat":"red"})
+        );
+        assert_eq!(count(&seen, "POST /v1/players/guest"), 0);
+        assert_eq!(a.take_save_error(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_revoked_key_is_asked_once_and_everything_answers() {
+        let (edge, seen) = fake(|_, _, _| no(401, "unauthorized"));
+        let (a, dir) = account("revoked", edge, Some("pt_sam"));
+        a.write_save("progress", "{}");
+        until("answered", || a.pending_writes() == 0);
+        let e = a.take_save_error().unwrap();
+        assert_eq!(
+            (e.slot.as_str(), e.code.as_str()),
+            ("progress", "unauthorized")
+        );
+        assert!(!a.ready());
+        assert!(a.error().is_some());
+        a.login("email", json!({}));
+        until("login refused", || matches!(a.take_login(), Some(Err(_))));
+        let pid = a.buy("hat");
+        until("buy refused", || {
+            a.take_buy().is_some_and(|b| b.purchase_id == pid)
+        });
+        // The old loop asked again after 1 s, then 2 s, ...
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["GET /v1/players/me pt_sam", "POST /v1/players/guest -"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_next_player_never_sees_the_last_ones_save() {
+        let cloud = Cloud::default();
+        let up = partii(cloud.clone(), false);
+        // Ada's "extra" can't be read just then: still not the guest's.
+        let (edge, _) = fake(move |call, token, body| {
+            if token == "pt_ada" && call.starts_with("GET") && call.ends_with("/extra") {
+                return no(500, "internal");
+            }
+            up(call, token, body)
+        });
+        let (a, dir) = account("changed", edge, None);
+        until("ready", || a.ready());
+        for slot in ["progress", "extra"] {
+            a.write_save(slot, r#"{"coins":10}"#);
+        }
+        a.unlock_achievement("first");
+        until("saved", || a.pending_writes() == 0);
+        assert!(a.read_save("extra").is_some());
+        // Signed in to an account the guest didn't merge into. A write the game queued behind the
+        // sign-in, before it was answered, was still the guest's.
+        a.login("email", json!({}));
+        a.write_save("progress", r#"{"coins":11}"#);
+        until("login", || a.take_login() == Some(Ok(())));
+        until("answered", || a.pending_writes() == 0);
+        assert_eq!(a.player_id().as_deref(), Some("p_ada"));
+        assert_eq!(a.take_save_error().unwrap().code, "player_changed");
+        for slot in ["progress", "extra"] {
+            assert_eq!(a.read_save(slot), None, "{slot}");
+            assert_eq!(a.save_rev(slot), 0, "{slot}");
+        }
+        assert!(!a.achieved("first"));
+        assert!(!cloud
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("p_ada/")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_merged_guests_progress_goes_along_and_merges() {
+        let cloud = Cloud::default();
+        let (edge, _) = fake(partii(cloud.clone(), true));
+        let (a, dir) = account("merged", edge, None);
+        until("ready", || a.ready());
+        a.write_save("progress", r#"{"coins":10}"#);
+        until("saved", || a.pending_writes() == 0);
+        let ada = (1, json!({"hat":"red"}));
+        cloud.lock().unwrap().insert("p_ada/progress".into(), ada);
+        // The write is queued before the sign-in is answered: it has never seen Ada's save.
+        a.login("email", json!({}));
+        a.write_save("progress", r#"{"coins":12}"#);
+        until("login", || a.take_login() == Some(Ok(())));
+        until("saved", || a.pending_writes() == 0);
+        assert_eq!(a.take_save_error(), None);
+        assert_eq!(
+            cloud.lock().unwrap()["p_ada/progress"].1,
+            json!({"coins":12,"hat":"red"})
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_says_so() {
+        let refuse = Arc::new(Mutex::new(None));
+        let (up, why) = (partii(Cloud::default(), false), refuse.clone());
+        let (edge, _) = fake(move |call, token, body| match *why.lock().unwrap() {
+            Some((status, code)) if call.starts_with("PUT") => no(status, code),
+            _ => up(call, token, body),
+        });
+        let (a, dir) = account("fails", edge, None);
+        until("ready", || a.ready());
+        let write = |text: &str| {
+            a.write_save("progress", text);
+            until("answered", || a.pending_writes() == 0);
+            a.take_save_error().map(|e| e.code)
+        };
+        assert_eq!(write("{}"), None);
+        assert_eq!(write("not json").as_deref(), Some("bad_json"));
+        for (status, code) in [
+            (401, "unauthorized"),
+            (403, "account_needed"),
+            (500, "internal"),
+            (409, "conflict"),
+        ] {
+            *refuse.lock().unwrap() = Some((status, code));
+            assert_eq!(write("{}").as_deref(), Some(code));
+        }
+        // Not taken, then stored after all: nothing to report.
+        a.write_save("progress", "{}");
+        *refuse.lock().unwrap() = None;
+        until("answered", || a.pending_writes() == 0);
+        assert_eq!(write("{}"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A token for this player, as the platform makes them.
+    fn token_for(player: &str) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let claims = json!({ "pid": player, "exp": 1 }).to_string();
+        let mut out = String::from("pt_");
+        for c in claims.as_bytes().chunks(3) {
+            let n = c.iter().fold(0u32, |n, b| (n << 8) | *b as u32) << (8 * (3 - c.len()));
+            for i in 0..=c.len() {
+                out.push(ABC[(n >> (18 - 6 * i)) as usize & 63] as char);
+            }
+        }
+        out + ".sig"
+    }
+
+    #[test]
+    fn a_token_names_its_player() {
+        for id in ["p_ada", "p_ad", "p_a", "p_2nnl"] {
+            assert_eq!(token_player(&token_for(id)).as_deref(), Some(id));
+        }
+        assert_eq!(token_player("pt_guest"), None);
+        assert_eq!(token_player("nonsense"), None);
+    }
+
+    /// Partii for the achievements tests: the guest is p_guest, any token is its player's ("ended"
+    /// ones answer 401), and a login is p_ada's. Unlocks land in `got` as "player achievement".
+    fn unlocks(
+        got: Arc<Mutex<Vec<String>>>,
+        ended: Option<String>,
+        merged: bool,
+    ) -> impl Fn(&str, &str, &Value) -> (u16, Value) {
+        move |call, token, _| {
+            let player = |id: &str| json!({ "id": id, "providers": ["device"] });
+            let path = call.split_once(' ').unwrap().1;
+            if path == "/v1/players/guest" {
+                let t = token_for("p_guest");
+                return (
+                    200,
+                    json!({ "ok": true, "player": player("p_guest"), "player_token": t }),
+                );
+            }
+            if ended.as_deref() == Some(token) {
+                return no(401, "unauthorized");
+            }
+            let me = token_player(token).unwrap_or_default();
+            if path == "/v1/players/login" {
+                let t = token_for("p_ada");
+                return (
+                    200,
+                    json!({ "ok": true, "player": player("p_ada"), "player_token": t, "merged": merged }),
+                );
+            }
+            if path == "/v1/players/me" {
+                return (200, json!({ "ok": true, "player": player(&me) }));
+            }
+            if path.ends_with("/unlock") {
+                let a = path.split("/achievements/").nth(1).unwrap();
+                got.lock()
+                    .unwrap()
+                    .push(format!("{me} {}", a.split('/').next().unwrap()));
+                return (200, json!({ "ok": true, "unlocked": true, "newly": true }));
+            }
+            (
+                200,
+                json!({ "ok": true, "entitlements": [], "achievements": [], "items": [] }),
+            )
+        }
+    }
+
+    /// The game on this device (`dir`), with this token.
+    fn launch(dir: &Path, edge: &str, token: Option<String>) -> Account {
+        Account::start(AccountConfig {
+            edge: edge.into(),
+            key: Some("pk_x".into()),
+            player_token: token,
+            game: "g".into(),
+            data_dir: dir.into(),
+            analytics: false,
+            ..AccountConfig::default()
+        })
+    }
+
+    const OFFLINE: &str = "http://127.0.0.1:9";
+
+    fn new_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("partii-account-{name}-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_offline_achievement_waits_for_the_player_who_earned_it() {
+        let dir = new_dir("earner");
+        // Sam plays offline, then a guest does.
+        launch(&dir, OFFLINE, Some(token_for("p_sam"))).unlock_achievement("sams");
+        launch(&dir, OFFLINE, None).unlock_achievement("guests");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (edge, _) = fake(unlocks(got.clone(), None, false));
+        // Ada is next, online: nothing the others earned goes to Ada.
+        let a = launch(&dir, &edge, Some(token_for("p_ada")));
+        a.unlock_achievement("adas");
+        until("ready", || a.ready() && got.lock().unwrap().len() == 1);
+        assert_eq!(*got.lock().unwrap(), ["p_ada adas"]);
+        assert!(!a.achieved("sams") && !a.achieved("guests"));
+        // Then the guest, then Sam: each gets their own.
+        let g = launch(&dir, &edge, None);
+        until("ready", || g.ready());
+        assert_eq!(got.lock().unwrap()[1..], ["p_guest guests"]);
+        let s = launch(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || s.ready());
+        assert_eq!(got.lock().unwrap()[2..], ["p_sam sams"]);
+        assert!(!dir.join("partii-achievements-g.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_ended_sign_ins_achievements_never_go_to_the_guest() {
+        let dir = new_dir("ended-earner");
+        let sam = token_for("p_sam");
+        launch(&dir, OFFLINE, Some(sam.clone())).unlock_achievement("sams");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (edge, _) = fake(unlocks(got.clone(), Some(sam), false));
+        let a = launch(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || a.ready());
+        assert_eq!(a.player_id().as_deref(), Some("p_guest"));
+        a.unlock_achievement("guests");
+        until("sent", || !got.lock().unwrap().is_empty());
+        assert_eq!(*got.lock().unwrap(), ["p_guest guests"]);
+        assert_eq!(
+            read_queue(&dir.join("partii-achievements-g.json"))[0]
+                .player
+                .as_deref(),
+            Some("p_sam")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_guests_achievements_go_along_only_when_they_merge() {
+        for merged in [true, false] {
+            let dir = new_dir(if merged { "merges" } else { "stays" });
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let up = unlocks(got.clone(), None, merged);
+            // The guest's unlock can't be sent: Partii fails it until the guest signs in as Ada.
+            let (edge, _) = fake(move |call, token, body| {
+                if call.ends_with("/unlock") && token == token_for("p_guest") {
+                    return no(500, "internal");
+                }
+                up(call, token, body)
+            });
+            let a = launch(&dir, &edge, None);
+            until("ready", || a.ready());
+            a.unlock_achievement("first");
+            a.login("email", json!({}));
+            until("login", || a.take_login() == Some(Ok(())));
+            assert_eq!(a.player_id().as_deref(), Some("p_ada"));
+            let want: &[&str] = if merged { &["p_ada first"] } else { &[] };
+            assert_eq!(*got.lock().unwrap(), want);
+            assert_eq!(a.achieved("first"), merged);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_older_versions_queue_goes_to_whoever_signs_in_next() {
+        let dir = new_dir("older");
+        let queue = dir.join("partii-achievements-g.json");
+        std::fs::write(&queue, r#"[{"id":"old","progress":null,"at":1}]"#).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (edge, _) = fake(unlocks(got.clone(), None, false));
+        let a = launch(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || a.ready());
+        assert_eq!(*got.lock().unwrap(), ["p_sam old"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

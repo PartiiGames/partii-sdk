@@ -27,6 +27,18 @@
   - Native: **pings and requests no longer queue behind relay bytes.** The session socket keeps text frames (pings, requests, the leave) in their own queue, written before the next relay frame. A host flooding the relay faster than its link used to hold its pings seconds behind the flood, miss the edge's pong, and drop the socket as silent every few seconds.
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
 
+## partii-account 0.2.2 (2026-12-23)
+
+Only `partii-account` moves; every other crate stays at 0.2.1. Games on 0.2.1 get it with `cargo update -p partii-account`: nothing public changes or goes away, one method and one type are new.
+
+- `partii-account`: **sign-ins that end, and saves that fail.**
+  - A stored `player_token` that has ended (401) becomes this device's guest, once. Banned or refused (403), offline and 5xx keep the player.
+  - A missing or revoked key is asked once, not forever: `error` says so, `ready` stays false, and every write, sign-in and buy is answered with the refusal at once.
+  - After a sign-in as someone else, `read_save` never shows the last player's save: a slot the new player hasn't saved is empty. Only a guest that merged into the account takes its saves along. A write made before the change isn't sent.
+  - A write made before the player's saves were fetched (offline at launch, during a sign-in) merges with them; it used to replace them.
+  - An achievement earned offline stays with the player who earned it: signed in as someone else, it waits in the queue until they are back. A guest who merges into an account takes theirs along. A queue left by an older version goes to whoever signs in next, as before.
+  - New `take_save_error` (`SaveError {slot, code, message}`): a write that wasn't stored, and why. `pending_writes` at 0 only says every write was answered.
+
 ## 0.2.1 (2026-11-25)
 
 Every SDK crate moves to 0.2.1. Patch bump: one new `Config` field, on by default.
