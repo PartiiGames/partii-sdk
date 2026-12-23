@@ -682,6 +682,44 @@ fn members_rename_themselves() {
 }
 
 #[test]
+fn each_update_is_answered_by_its_id() {
+    let mut c = in_room(1, &[1, 2]);
+    c.drain();
+    let listed = c.update(json!({"meta": {"listing": {"name": "Ada's room"}}}));
+    let refused = c.update(json!({"meta": {"listing": {"name": ""}}}));
+    let renamed = c.member_update(Some("Ada"), None);
+    c.drain();
+    // The refusal overtakes the first one's answer.
+    c.on_text(
+        &json!({"t": "err", "id": refused, "code": "listing_rejected", "message": "meta.listing.name: 1-40 characters", "field": "listing.name"}).to_string(),
+        3.0,
+    );
+    assert_eq!(
+        events(&c.drain()),
+        [Event::Failed {
+            req: refused,
+            code: "listing_rejected".into(),
+            message: "meta.listing.name: 1-40 characters".into(),
+            field: Some("listing.name".into()),
+        }]
+    );
+    let mut now = room(1, &[1, 2]);
+    now["meta"] = json!({"listing": {"name": "Ada's room"}});
+    c.on_text(&json!({"t": "ok", "id": listed, "room": now}).to_string(), 4.0);
+    assert!(matches!(&events(&c.drain())[..], [Event::Updated { req, room }]
+        if *req == listed && room.meta["listing"]["name"] == "Ada's room"));
+    // Your own member: the room comes with the new name in it.
+    let me = json!({"mid": 1, "kind": "game", "name": "Ada", "meta": null, "status": "active"});
+    c.on_text(&json!({"t": "ok", "id": renamed, "member": me}).to_string(), 5.0);
+    assert!(matches!(&events(&c.drain())[..], [Event::Updated { req, room }]
+        if *req == renamed && room.members[0].name == "Ada" && room.meta["listing"]["name"] == "Ada's room"));
+    // No other request's ok is an update.
+    let kick = c.kick(2);
+    c.on_text(&json!({"t": "ok", "id": kick}).to_string(), 6.0);
+    assert!(events(&c.drain()).is_empty());
+}
+
+#[test]
 fn the_host_keeps_its_reclaim_token_through_room_updates() {
     let mut c = core(true);
     online(&mut c, "ws");

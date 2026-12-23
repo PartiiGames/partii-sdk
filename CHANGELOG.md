@@ -2,7 +2,17 @@
 
 ## 0.3.0 (not published yet)
 
-Every SDK crate moves to 0.3.0, `partii-account` included (it also has everything in its 0.2.2, below), as is the TLS fix of `partii-net` 0.2.2. A minor bump because the `partii-net` `Action` enum has a new variant, `PostLeave`: a driver that matches on it needs one more arm. Games that use `Engine` or `WebEngine` need no change.
+Every SDK crate moves to 0.3.0, `partii-account` included (it also has everything in its 0.2.2, below), as is the TLS fix of `partii-net` 0.2.2. A minor bump because of `partii-net`:
+
+- `Event` has a new variant (`Updated`) and is `#[non_exhaustive]` from now on: a `match` on it needs a `_` arm, and later events won't break one that has it.
+- `Event::Failed` has a new field: a pattern that names its fields needs `..`.
+- `Engine::update` returns the request id (it returned nothing).
+- `Action` has a new variant, `PostLeave`: a driver that matches on it needs one more arm.
+
+Games that use `WebEngine` need no change.
+
+- `partii-net`: **the engine says when the room accepted your update.** `update` and `member_update` return a request id; `Event::Updated { req, room }` (`updated` on the web) answers that one with the room as it is now, `Event::Failed` with the same `req` refuses it. No more waiting to see whether a refusal comes. `bevy_partii` has `Rooms::update` for it.
+- `partii-net`: **a refusal names the field.** `Event::Failed` has `field`, such as `listing.name` with `listing_rejected` (`None`, or `null` on the web, when the edge names none).
 
 - `partii-account`: **a sign-in that ended is no longer a silent switch to the guest.** `take_player_change` says once why the player changed (`PlayerChange`), by the time `ready` is true. Nothing at a plain start.
   - `SignInEnded`: the stored `player_token` has ended (401), so this device's guest plays now. Forget the token, and show for example "You've been signed out. Sign in again."

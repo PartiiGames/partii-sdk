@@ -201,6 +201,13 @@ impl Rooms {
         self.engine.auth(token)
     }
 
+    /// Host only: change the room, e.g. `json!({"meta": {"listing": {"visibility": "public",
+    /// "name": "Ada's room"}}})`. Returns the request id: an `Updated` or `Failed` [`RoomEvent`]
+    /// answers it.
+    pub fn update(&self, patch: serde_json::Value) -> u32 {
+        self.engine.update(patch)
+    }
+
     /// The engine, for anything not wrapped here.
     pub fn engine(&self) -> &partii_net::Engine {
         &self.engine
@@ -232,6 +239,7 @@ fn pump_rooms(
                     E::Created { room, .. }
                     | E::Joined { room, .. }
                     | E::RoomUpdated { room }
+                    | E::Updated { room, .. }
                     | E::Resumed { room } => rooms.room = Some(room.clone()),
                     E::RoomClosed { .. } => rooms.room = None,
                     _ => {}

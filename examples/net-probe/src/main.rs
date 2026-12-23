@@ -379,6 +379,7 @@ fn host(a: &Args) {
                 req: r,
                 code: c,
                 message,
+                ..
             } if r == req => {
                 println!(
                     "{}",
@@ -573,6 +574,7 @@ fn member(a: &Args) {
                     req: r,
                     code: c,
                     message,
+                    ..
                 } if r == req => {
                     errors.push(format!("join: {c}: {message}"));
                 }

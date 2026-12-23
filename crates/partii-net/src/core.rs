@@ -197,8 +197,9 @@ pub struct Config {
 
 pub use partii_protocol::room::{Away, AuthErrorCode, IceServer, Member, Room, AWAY_CAP};
 
-/// What the game sees.
+/// What the game sees. Later versions add events: a `match` needs a `_` arm.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event {
     /// The session socket is up (first time or resumed).
@@ -216,10 +217,20 @@ pub enum Event {
         req: u32,
         room: Room,
     },
+    /// Request `req` was refused, or never reached the edge (`offline`).
     Failed {
         req: u32,
         code: String,
         message: String,
+        /// What was wrong, when the edge names it: `listing.name` with `listing_rejected`.
+        field: Option<String>,
+    },
+    /// The edge accepted this engine's own [`Core::update`] or [`Core::member_update`]: `req` is
+    /// what that call returned, `room` the room with the change in it. (Refused: `Failed` with
+    /// the same `req`. The others get `RoomUpdated` / `MemberUpdated`.)
+    Updated {
+        req: u32,
+        room: Room,
     },
     /// Comes right before the `Failed` for request `req` when partii refused it
     /// for being busy (`rate_limited`): wait this long before trying again.
@@ -431,6 +442,8 @@ enum Req {
     Auth,
     /// A leave whose ack the engine waits for (`Leaving`).
     Leave,
+    /// The room's or this member's own.
+    Update,
     Other,
 }
 
@@ -751,6 +764,7 @@ impl Core {
                 req: id,
                 code: "offline".into(),
                 message: "not connected to partii yet".into(),
+                field: None,
             });
         }
         id
@@ -779,6 +793,7 @@ impl Core {
                     req: id,
                     code: "offline".into(),
                     message: "could not reach partii".into(),
+                    field: None,
                 });
             } else {
                 keep.push((id, v, Some(since)));
@@ -964,6 +979,7 @@ impl Core {
     /// The host may also switch the topology: `{"topology": "star"}` or
     /// `"mesh"` (a host whose page reloaded as a fresh engine and resumed its
     /// room is on a mesh, which links everyone, until it does).
+    /// The reply is [`Event::Updated`] or `Failed`, with the id this returns.
     pub fn update(&mut self, patch: Value) -> u32 {
         if !patch["topology"].is_null() && self.is_host() {
             self.topology = Topology::parse(&patch["topology"]);
@@ -974,12 +990,13 @@ impl Core {
         }
         let mut v = patch;
         v["t"] = json!("update");
-        self.request(Req::Other, v)
+        self.request(Req::Update, v)
     }
     pub fn kick(&mut self, mid: u16) -> u32 {
         self.request(Req::Other, json!({"t": "kick", "mid": mid}))
     }
     /// Change your own member name and/or meta; the others get `MemberUpdated`.
+    /// The reply is [`Event::Updated`] or `Failed`, with the id this returns.
     pub fn member_update(&mut self, name: Option<&str>, meta: Option<Value>) -> u32 {
         let mut v = json!({"t": "member_update"});
         if let Some(n) = name {
@@ -988,7 +1005,7 @@ impl Core {
         if let Some(m) = meta {
             v["meta"] = m;
         }
-        self.request(Req::Other, v)
+        self.request(Req::Update, v)
     }
     /// The app is going to the background (PROTOCOL.md "Away"): hold this
     /// engine's seat for the room's `away_grace_ms`. The reply is
@@ -1023,6 +1040,7 @@ impl Core {
             req: id,
             code: "not_enabled".into(),
             message: "the away grace is off: start the engine with Config { away: true, .. }".into(),
+            field: None,
         });
         id
     }
@@ -1267,6 +1285,7 @@ impl Core {
                 req: id,
                 code: "offline".into(),
                 message: "connection dropped".into(),
+                field: None,
             });
         }
         if was_up {
@@ -1864,6 +1883,7 @@ impl Core {
                 req: id,
                 code: m["code"].as_str().unwrap_or("internal").into(),
                 message: m["message"].as_str().unwrap_or("").into(),
+                field: m["field"].as_str().map(str::to_string),
             });
             return;
         }
@@ -1900,6 +1920,11 @@ impl Core {
                 .and_then(|r| r.members.iter_mut().find(|x| x.mid == member.mid))
             {
                 *x = member;
+            }
+        }
+        if kind == Req::Update {
+            if let Some(room) = self.room.clone() {
+                self.emit(Event::Updated { req: id, room });
             }
         }
     }

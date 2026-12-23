@@ -927,10 +927,8 @@ impl Engine {
             perform(&sh);
         })
     }
-    pub fn update(&self, patch: Value) {
-        self.act(|c| {
-            c.update(patch);
-        })
+    pub fn update(&self, patch: Value) -> u32 {
+        self.act(|c| c.update(patch))
     }
     pub fn kick(&self, mid: u16) {
         self.act(|c| {
@@ -1060,7 +1058,8 @@ impl WebEngine {
     }
 
     /// Host only: change the room (`{"joinable":false}`, `{"kinds":{...}}`, `{"meta":...}`, `{"away_grace_ms":60000}`).
-    pub fn update(&self, patch: &str) {
+    /// Returns the request id: the reply is an `updated` or `failed` event with that `req`.
+    pub fn update(&self, patch: &str) -> u32 {
         self.e
             .update(serde_json::from_str(patch).unwrap_or(Value::Null))
     }
@@ -1071,6 +1070,7 @@ impl WebEngine {
     }
 
     /// Change your own name and/or meta (JSON `{"name":..,"meta":..}`); the others get `member_updated`.
+    /// Returns the request id: the reply is an `updated` or `failed` event with that `req`.
     #[wasm_bindgen(js_name = memberUpdate)]
     pub fn member_update(&self, patch: &str) -> u32 {
         let v: Value = serde_json::from_str(patch).unwrap_or(Value::Null);
