@@ -1,24 +1,28 @@
 {
- "about": "ICE candidate filter table (partii-backend 2026-12-08). One table for partii-net (crates/partii-net/src/cand.rs) and partii's edge signalling (platform/edge/src/candidates.ts, a byte-identical copy at platform/edge/test/fixtures/ice-candidates.json). out: keep (sent as is), drop (not sent), rewrite (sent as `to`). sdp: whole descriptions, in -> out.",
+ "about": "ICE candidate filter table, one for partii-net (crates/partii-net/src/cand.rs) and partii's edge signalling (which keeps a byte-identical copy). out: keep (sent as is), drop (not sent), rewrite (sent as `to`). sdp: whole descriptions, in -> out. lan, where it differs from out: the answer between two players on one network; the engine always gives this one, and the edge gives it only when both connect from the same public address.",
  "candidates": [
   {
    "in": "candidate:842163049 1 udp 2122260223 192.168.1.20 50000 typ host generation 0 ufrag abcd network-id 1",
    "out": "drop",
+   "lan": "keep",
    "why": "private 192.168/16"
   },
   {
    "in": "candidate:842163049 1 udp 2122260223 10.0.0.5 50000 typ host",
    "out": "drop",
+   "lan": "keep",
    "why": "private 10/8"
   },
   {
    "in": "candidate:842163049 1 udp 2122260223 172.16.0.1 50000 typ host",
    "out": "drop",
+   "lan": "keep",
    "why": "private 172.16/12, low end"
   },
   {
    "in": "candidate:842163049 1 udp 2122260223 172.31.255.254 50000 typ host",
    "out": "drop",
+   "lan": "keep",
    "why": "private 172.16/12, high end"
   },
   {
@@ -84,11 +88,13 @@
   {
    "in": "candidate:842163049 1 udp 2122260223 fd12:3456:789a::1 50000 typ host",
    "out": "drop",
+   "lan": "keep",
    "why": "IPv6 ULA fd00::/8"
   },
   {
    "in": "candidate:842163049 1 udp 2122260223 fc00::1 50000 typ host",
    "out": "drop",
+   "lan": "keep",
    "why": "IPv6 ULA fc00::/8"
   },
   {
@@ -194,6 +200,7 @@
   {
    "in": "a=candidate:842163049 1 UDP 2122260223 192.168.0.4 50000 typ host",
    "out": "drop",
+   "lan": "keep",
    "why": "an SDP line, private"
   },
   {
@@ -271,7 +278,8 @@
   {
    "name": "an offer with private addresses",
    "in": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 192.168.1.20\r\na=rtcp:9 IN IP4 10.0.0.5\r\na=candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host generation 0\r\na=candidate:2 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50001 typ host generation 0\r\na=candidate:3 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 192.168.1.20 rport 50000 generation 0\r\na=candidate:4 1 udp 1 bad\r\na=end-of-candidates\r\na=ice-ufrag:abcd\r\n",
-   "out": "v=0\r\no=- 4611731400430051336 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=candidate:2 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50001 typ host generation 0\r\na=candidate:3 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0\r\na=end-of-candidates\r\na=ice-ufrag:abcd\r\n"
+   "out": "v=0\r\no=- 4611731400430051336 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=candidate:2 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50001 typ host generation 0\r\na=candidate:3 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0\r\na=end-of-candidates\r\na=ice-ufrag:abcd\r\n",
+   "lan": "v=0\r\no=- 4611731400430051336 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host generation 0\r\na=candidate:2 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50001 typ host generation 0\r\na=candidate:3 1 udp 1686052607 203.0.113.7 61000 typ srflx raddr 0.0.0.0 rport 0 generation 0\r\na=end-of-candidates\r\na=ice-ufrag:abcd\r\n"
   },
   {
    "name": "nothing private: unchanged",
@@ -291,7 +299,8 @@
   {
    "name": "no trailing newline",
    "in": "a=candidate:1 1 udp 1 10.0.0.1 9 typ host",
-   "out": ""
+   "out": "",
+   "lan": "a=candidate:1 1 udp 1 10.0.0.1 9 typ host"
   }
  ]
 }
