@@ -22,6 +22,8 @@ Games that use `WebEngine` need no change.
   - An old guest token that this device's guest replaces with a new one is the same player: nothing is told, and what the game saved meanwhile is kept (it used to fail with `player_changed`).
 - `bevy_partii`: the same as a message, `PlayerChanged(PlayerChange)`. The plugin takes it from the account, so read the message, not `take_player_change`.
 
+- `partii-net`: **a late leave can't take the seat of a player who already came back.** Every `leave` and `POST /v1/leave` now names the seat it is for (`mid`), so leaving a room and joining the same code again right away keeps the new seat. Older edges ignore the field.
+
 - `partii-net` (web): **a page without WebRTC goes straight to the WebSocket relay.** No `RTCPeerConnection` (a browser or runtime with WebRTC switched off, such as Partii Runtime while its host candidates carry the LAN address), or a constructor that throws: the engine is relay only from that moment, with no retry loop and no wait on an ICE timeout (play was already on the relay, which opens the moment both peers are in the room). It logs once to the console why.
   - **Peers stop offering.** An engine without WebRTC tells each peer (`signal` data `{"pc": "none"}`, which older engines ignore), so theirs drop their WebRTC paths to it instead of offering every few seconds; their links to everyone else are unchanged.
   - For drivers: `Core::webrtc_unavailable(now)` (the web driver calls it when the constructor throws), `Core::webrtc_off()`. `Config::no_webrtc` engines tell their peers too.
