@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (not published yet)
+
+Every SDK crate moves to 0.2.2.
 
 - `partii-account`: **sign-ins that end, and saves that fail.**
   - A stored `player_token` that has ended (401) becomes this device's guest, once. Banned or refused (403), offline and 5xx keep the player.
   - A missing or revoked key is asked once, not forever: `error` says so, `ready` stays false, and every write, sign-in and buy is answered with the refusal at once.
   - After a sign-in as someone else, `read_save` never shows the last player's save: a slot the new player hasn't saved is empty. Only a guest that merged into the account takes its saves along. A write made before the change isn't sent.
   - A write made before the player's saves were fetched (offline at launch, during a sign-in) merges with them; it used to replace them.
+  - An achievement earned offline stays with the player who earned it: signed in as someone else, it waits in the queue until they are back. A guest who merges into an account takes theirs along. A queue left by an older version goes to whoever signs in next, as before.
   - New `take_save_error` (`SaveError {slot, code, message}`): a write that wasn't stored, and why. `pending_writes` at 0 only says every write was answered.
 - `partii-net` (web): **a page without WebRTC goes straight to the WebSocket relay.** No `RTCPeerConnection` (a browser or runtime with WebRTC switched off, such as Partii Runtime while its host candidates carry the LAN address), or a constructor that throws: the engine is relay only from that moment, with no retry loop and no wait on an ICE timeout (play was already on the relay, which opens the moment both peers are in the room). It logs once to the console why.
   - **Peers stop offering.** An engine without WebRTC tells each peer (`signal` data `{"pc": "none"}`, which older engines ignore), so theirs drop their WebRTC paths to it instead of offering every few seconds; their links to everyone else are unchanged.
@@ -32,6 +35,11 @@
   - A socket that resumes while the edge still holds the room this engine left leaves it again instead of taking it back.
   - Native: **pings and requests no longer queue behind relay bytes.** The session socket keeps text frames (pings, requests, the leave) in their own queue, written before the next relay frame. A host flooding the relay faster than its link used to hold its pings seconds behind the flood, miss the edge's pong, and drop the socket as silent every few seconds.
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
+
+- `partii-net`: **less relay traffic.** A flush's datagrams on the WebSocket relay go out per link in as few frames as fit (reliable and unreliable apart, each frame within the edge's 64 KB). When several members get the same unreliable frame, it goes up once (`RELAY_MULTI`) and the edge hands each their copy, as they got it before; only on an edge that says it takes them. Reliable messages, acks and pings never do.
+- `partii-net`: **a socket stuck connecting is given up after 5 s** and tried again; it used to wait forever. A create or join held for the socket has exactly one outcome.
+- `partii-net` (web): `WebEngine.close()` stops an engine without leaving the room, so a fresh engine can resume the seat. `free()` does the same; it used to leave the socket open.
+- `partii-client`: operations regenerated from Partii's API.
 
 ## 0.2.1 (2026-11-25)
 
