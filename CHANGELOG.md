@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `partii-net`: **a room can outlive its host.** Create it with `{"handover": {"kinds": ["game"]}}` and set `Config::can_host` in a game that can carry on as host: when the host leaves, or its connection is gone past its hold, a member takes over and the room, its code and its members stay. Both are off by default, and a game that uses neither sees no change. Needs an edge with host handover (the created room then says `handover`); an older one ignores the setting.
+  - `Event::HostChanged { from, to, reason, room }` (`host_changed` on the web). The new host's `room.reclaim` is its own token. `reason` is `left`, `timeout`, or `missed` for a change while this engine was reconnecting.
+  - In a star, members link to the new host by themselves; in a mesh the links stay. A game without `can_host` hears `RoomUpdated` with the new `host`, and is never made host.
+  - `close_room()` / `close_room_wait()` (`closeRoom()` on the web) end the room for everyone; `leave()` passes the host on.
+  - `Room` has `handover`, `host_epoch` and `topology`, and `Config` has `can_host`: code that builds either literally needs `..Default::default()` or the new fields.
+  - `Failed { code: "host_moved" }` answers a create that reclaims a room which is still going: join its code instead.
+- `bevy_partii`: `Rooms::room()` follows `HostChanged`.
+
+- `partii-net`: **a late leave can't take the seat of a player who already came back.** Every `leave` and `POST /v1/leave` now names the seat it is for (`mid`), so leaving a room and joining the same code again right away keeps the new seat. Older edges ignore the field.
+
 ## 0.3.0 (not published yet)
 
 Every SDK crate moves to 0.3.0, `partii-account` included (it also has everything in its 0.2.2, below), as is the TLS fix of `partii-net` 0.2.2. A minor bump because of `partii-net`:
@@ -21,8 +33,6 @@ Games that use `WebEngine` need no change.
   - A banned player (403) stays the player, and `error` says so: no change is told. A game's own sign-out isn't told either.
   - An old guest token that this device's guest replaces with a new one is the same player: nothing is told, and what the game saved meanwhile is kept (it used to fail with `player_changed`).
 - `bevy_partii`: the same as a message, `PlayerChanged(PlayerChange)`. The plugin takes it from the account, so read the message, not `take_player_change`.
-
-- `partii-net`: **a late leave can't take the seat of a player who already came back.** Every `leave` and `POST /v1/leave` now names the seat it is for (`mid`), so leaving a room and joining the same code again right away keeps the new seat. Older edges ignore the field.
 
 - `partii-net` (web): **a page without WebRTC goes straight to the WebSocket relay.** No `RTCPeerConnection` (a browser or runtime with WebRTC switched off, such as Partii Runtime while its host candidates carry the LAN address), or a constructor that throws: the engine is relay only from that moment, with no retry loop and no wait on an ICE timeout (play was already on the relay, which opens the moment both peers are in the room). It logs once to the console why.
   - **Peers stop offering.** An engine without WebRTC tells each peer (`signal` data `{"pc": "none"}`, which older engines ignore), so theirs drop their WebRTC paths to it instead of offering every few seconds; their links to everyone else are unchanged.

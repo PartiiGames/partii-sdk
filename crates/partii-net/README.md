@@ -50,8 +50,34 @@ engine.create_with("mygame", "game", "Host", meta, json!({"max_members": 8, "top
 - **The creator decides.** Its engine tells every member the room's topology over signaling as it links to them, and members follow it whatever they asked for: a phone page that calls plain `join` becomes a star member of a star room, and a member that asked for a star in a mesh room meshes. Members hold their member-to-member links (not the host link) until they hear it, at most `TOPOLOGY_WAIT_MS` (2 s); a host on an older SDK says nothing (and always meshes), and then a member that asked for no topology meshes with it, while one that asked for one keeps it. A `topology` field on the room itself (when partii's edge carries one) wins at once.
 - **Sends in a star.** A member's `BROADCAST` reaches the host only. A send from a member to another member has no link to go on: it is dropped and `Event::Error` says so (once per member per room). Send to the host and have the game forward it. The host sends to anyone.
 - **Switching.** The host can switch a running room with `update(json!({"topology": "star"}))` (or `"mesh"`); members follow. A host page that reloads as a fresh engine is back on a mesh until it sends that update.
-- **Host migration.** partii's edge doesn't migrate hosts: when the host leaves, the room closes (`RoomClosed { reason: "host_left" }`, or `"host_lost"` while it may reclaim the code). Should a room ever name a new host (`room_updated` with another `host`), the star rebuilds around it: the new host links to everyone, the others to it only.
+- **A new host** ([below](#host-handover)): the star rebuilds around it: the new host links to everyone, the others to it only. A mesh keeps its links.
 - `engine.stats()["topology"]` says which one an engine follows; `Core::topology()` / `Core::linked(mid)` too.
+
+## Host handover
+
+A room closes when its host leaves (`RoomClosed { reason: "host_left" }`, or `"host_lost"` while the host may reclaim the code). A room can pass the host on instead, when both of these are set:
+
+```rust
+// 1. The game can carry on as host from what every member already has:
+let engine = Engine::start(Config { can_host: true, ..config });
+// 2. The room asks for it, naming the member kinds that may become host:
+engine.create_with("mygame", "game", "Host", meta, json!({"handover": {"kinds": ["game"]}}));
+
+match ev {
+    Event::HostChanged { from, to, reason, room } if to == room.you => { /* take over; room.reclaim is your token now */ }
+    Event::HostChanged { room, .. } => { /* follow room.host from here on */ }
+    _ => {}
+}
+```
+
+- **Who and when.** The member that has been in the room longest among those that can; at once when the host leaves, after its hold (the away grace) when its connection drops. If nobody can, the room closes as before.
+- **State is yours.** Partii moves the role, not your game's state: every member must already have what the next host needs.
+- **Two hosts for a moment.** Follow only messages from `room.host`, put `room.host_epoch` in what you send as host, and keep a message with a higher number than yours until `HostChanged` arrives (over a WebRTC link it can come first).
+- **Slept through.** A change while this engine was reconnecting arrives as `HostChanged { reason: "missed" }` before `Online`; the new host's token then follows in a `RoomUpdated`.
+- **Open lobbies.** The room leaves the list at every change; the new host lists it again with an `update` that has a `listing`.
+- **Ending the room.** `close_room()` (`closeRoom()` on the web) ends it for everyone; `leave()` passes the host on. The old host may join again by code, as an ordinary member.
+
+On the web: `"can_host": true` in the config, `"handover"` in `createWith`'s settings, and a `host_changed` event. Protocol: <https://partii.games/docs/PROTOCOL.md> ("Host handover").
 
 Native builds use tokio; `wasm32` builds use the browser's WebSocket and WebRTC.
 

@@ -11,6 +11,7 @@ fn core(no_webrtc: bool) -> Core {
         away: false,
         paths: vec![],
         no_net_stats: false,
+        can_host: false,
     })
 }
 
@@ -3797,4 +3798,286 @@ fn signals_carry_lan_host_candidates_and_no_other_private_address() {
     assert!(c.drain().iter().any(|a| matches!(a, Action::PcSignal { .. })));
     c.on_text(&json!({"t": "signal", "from": 2, "data": {"pc": "direct", "gen": gen, "type": "cand", "cand": {"candidate": "candidate:1 1 udp 1 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 9 typ host"}}}).to_string(), 3.0);
     assert!(c.drain().iter().any(|a| matches!(a, Action::PcSignal { .. })));
+}
+
+// ── Host handover (PROTOCOL.md "Host handover") ──
+
+/// A handover room as `you` sees it: `host` at `epoch`.
+fn ho_room(you: u16, mids: &[u16], host: u16, epoch: u32) -> Value {
+    let mut r = room(you, mids);
+    r["host"] = json!(host);
+    r["host_epoch"] = json!(epoch);
+    r["handover"] = json!({"kinds": ["game"]});
+    r["topology"] = json!("star");
+    r
+}
+fn host_changed(you: u16, mids: &[u16], from: u16, to: u16, epoch: u32, reclaim: Option<&str>) -> String {
+    let mut m = json!({"t": "host_changed", "code": "ABCDE", "from": from, "to": to, "reason": "left", "epoch": epoch, "room": ho_room(you, mids, to, epoch)});
+    if let Some(r) = reclaim {
+        m["reclaim"] = json!(r);
+    }
+    m.to_string()
+}
+/// Member `you` of a handover room {1, 2, 3} hosted by 1, in a game that can host.
+fn ho_member(you: u16) -> Core {
+    let mut c = core(true);
+    c.cfg.can_host = true;
+    online(&mut c, "ws");
+    c.leave_ack = true;
+    let id = if you == 1 { c.create("g", None, "game", "", Value::Null) } else { c.join("ABCDE", "game", "", Value::Null) };
+    let mut r = ho_room(you, &[1, 2, 3], 1, 1);
+    if you == 1 {
+        r["reclaim"] = json!("maker");
+    }
+    c.on_text(&json!({"t": "ok", "id": id, "room": r}).to_string(), 0.0);
+    c.drain();
+    c
+}
+fn resume(c: &mut Core, now: f64, room: Value) -> Vec<Event> {
+    c.on_socket_closed(now);
+    c.tick(now);
+    c.on_socket_open(now);
+    c.drain();
+    c.on_text(&json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": [], "leave_ack": true, "room": room}).to_string(), now);
+    events(&c.drain())
+}
+const LEFT_1: &str = r#"{"t":"member_left","mid":1,"reason":"left"}"#;
+
+#[test]
+fn hello_says_the_game_can_host_only_when_asked() {
+    let caps = |on: bool| {
+        let mut c = core(true);
+        c.cfg.can_host = on;
+        c.tick(0.0);
+        c.on_socket_open(0.0);
+        texts(&c.drain())[0]["caps"].clone()
+    };
+    assert_eq!(caps(false), json!(["reset", "net_stats", "relay_multi", "leave_ack"]), "nothing new for a game that didn't ask");
+    assert_eq!(caps(true), json!(["reset", "net_stats", "relay_multi", "leave_ack", "host_change"]));
+    let cfg: Config = serde_json::from_str(r#"{"edge":"https://e","key":"pk"}"#).unwrap();
+    assert!(!cfg.can_host);
+}
+
+#[test]
+fn a_create_with_handover_says_its_topology_and_one_without_is_as_before() {
+    let sent = |settings: Value| {
+        let mut c = core(true);
+        online(&mut c, "ws");
+        c.create_with("g", "game", "H", Value::Null, settings);
+        texts(&c.drain())[0].clone()
+    };
+    let h = json!({"kinds": ["game"]});
+    let v = sent(json!({"handover": h}));
+    assert_eq!((&v["handover"], &v["topology"]), (&h, &json!("star")));
+    assert_eq!(sent(json!({"handover": h, "topology": "mesh"}))["topology"], "mesh");
+    let plain = sent(json!({"max_members": 4}));
+    assert!(plain.get("topology").is_none() && plain.get("handover").is_none());
+}
+
+#[test]
+fn a_member_hears_the_new_host_and_links_to_it() {
+    let mut c = ho_member(3);
+    assert!(c.linked(1) && !c.linked(2));
+    c.on_text(LEFT_1, 1.0);
+    c.on_text(&host_changed(3, &[2, 3], 1, 2, 2, None), 1.0);
+    let ev = events(&c.drain());
+    assert!(matches!(&ev[0], Event::MemberLeft { mid: 1, .. }), "{ev:?}");
+    let Event::HostChanged { from: 1, to: 2, reason, room } = &ev[1] else { panic!("{ev:?}") };
+    assert_eq!((reason.as_str(), room.host, room.host_epoch, &room.reclaim), ("left", 2, Some(2), &None));
+    // The link to the new host comes after the news, and works on the relay at once.
+    assert!(matches!(&ev[2..], [Event::PeerConnected { mid: 2, .. }]) || ev.len() == 2, "{ev:?}");
+    assert!(c.linked(2) && !c.linked(1));
+    c.send(2, true, b"hi", 2.0);
+    assert!(!binaries(c.drain()).is_empty());
+    // Told again (the edge wasn't sure we heard): nothing.
+    c.on_text(LEFT_1, 3.0);
+    c.on_text(&host_changed(3, &[2, 3], 1, 2, 2, None), 3.0);
+    assert!(events(&c.drain()).iter().all(|e| !matches!(e, Event::HostChanged { .. } | Event::RoomUpdated { .. })));
+}
+
+#[test]
+fn the_new_host_gets_its_own_token_links_to_all_and_can_update() {
+    let mut c = ho_member(2);
+    c.on_text(LEFT_1, 1.0);
+    c.on_text(&host_changed(2, &[2, 3], 1, 2, 2, Some("mine")), 1.0);
+    let acts = c.drain();
+    let ev = events(&acts);
+    assert!(ev.iter().any(|e| matches!(e, Event::HostChanged { to: 2, room, .. } if room.reclaim.as_deref() == Some("mine") && room.you == 2)), "{ev:?}");
+    assert!(c.linked(3), "a star is linked to by its new host");
+    // It says the topology from now on.
+    assert!(texts(&acts).iter().any(|t| t["t"] == "signal" && t["to"] == 3 && t["data"] == json!({"pc": "net", "topology": "star"})));
+    // The token stays through room updates and its own update's reply.
+    c.on_text(&json!({"t": "room_updated", "room": ho_room(2, &[2, 3], 2, 2)}).to_string(), 2.0);
+    let id = c.update(json!({"meta": {"listing": {"name": "x"}}}));
+    c.on_text(&json!({"t": "ok", "id": id, "room": ho_room(2, &[2, 3], 2, 2)}).to_string(), 3.0);
+    assert_eq!(c.room().unwrap().reclaim.as_deref(), Some("mine"));
+}
+
+#[test]
+fn a_dead_token_is_not_kept() {
+    // Only the edge's word makes someone else host: whoever had a token loses it.
+    let mut c = ho_member(1);
+    assert_eq!(c.room().unwrap().reclaim.as_deref(), Some("maker"));
+    c.on_text(&json!({"t": "room_updated", "room": ho_room(1, &[1, 2, 3], 2, 2)}).to_string(), 1.0);
+    assert_eq!(c.room().unwrap().reclaim, None);
+}
+
+#[test]
+fn a_change_slept_through_is_told_at_the_resume_and_older_news_is_dropped() {
+    let mut c = ho_member(3);
+    let ev = resume(&mut c, 10_000.0, ho_room(3, &[2, 3], 2, 2));
+    let at = |f: &dyn Fn(&Event) -> bool| ev.iter().position(f);
+    let changed = at(&|e| matches!(e, Event::HostChanged { from: 1, to: 2, reason, .. } if reason == "missed")).expect("told");
+    assert!(changed < at(&|e| matches!(e, Event::Online { .. })).unwrap(), "{ev:?}");
+    assert!(c.linked(2) && !c.linked(1));
+    // What the edge kept for us meanwhile, in its order.
+    c.on_text(&json!({"t": "room_updated", "room": ho_room(3, &[1, 2, 3], 1, 1)}).to_string(), 10_001.0);
+    assert_eq!(c.room().unwrap().host, 2, "the old host isn't back");
+    c.on_text(LEFT_1, 10_001.0);
+    c.on_text(&host_changed(3, &[2, 3], 1, 2, 2, None), 10_001.0);
+    let ev = events(&c.drain());
+    assert!(ev.iter().all(|e| !matches!(e, Event::HostChanged { .. } | Event::RoomUpdated { .. })), "{ev:?}");
+}
+
+#[test]
+fn a_new_host_that_slept_through_it_gets_its_token_after() {
+    let mut c = ho_member(2);
+    let ev = resume(&mut c, 10_000.0, ho_room(2, &[2, 3], 2, 2));
+    assert!(ev.iter().any(|e| matches!(e, Event::HostChanged { to: 2, room, .. } if room.reclaim.is_none())), "{ev:?}");
+    assert!(c.linked(3));
+    c.on_text(LEFT_1, 10_001.0);
+    c.on_text(&host_changed(2, &[2, 3], 1, 2, 2, Some("mine")), 10_001.0);
+    let ev = events(&c.drain());
+    assert!(ev.iter().any(|e| matches!(e, Event::RoomUpdated { room } if room.reclaim.as_deref() == Some("mine"))), "{ev:?}");
+    assert!(ev.iter().all(|e| !matches!(e, Event::HostChanged { .. })));
+}
+
+#[test]
+fn two_changes_in_one_go_and_a_late_first_one() {
+    let mut c = ho_member(3);
+    c.on_text(LEFT_1, 1.0);
+    c.on_text(r#"{"t":"member_left","mid":2,"reason":"left"}"#, 1.0);
+    c.on_text(&host_changed(3, &[3], 2, 3, 3, Some("mine")), 1.0);
+    c.on_text(&host_changed(3, &[2, 3], 1, 2, 2, None), 2.0);
+    let ev = events(&c.drain());
+    assert_eq!(ev.iter().filter(|e| matches!(e, Event::HostChanged { .. })).count(), 1);
+    assert!(matches!(c.room(), Some(r) if r.host == 3 && r.reclaim.as_deref() == Some("mine")));
+}
+
+#[test]
+fn news_of_a_room_or_seat_we_left_is_nothing() {
+    let mut c = ho_member(3);
+    c.leave();
+    c.drain();
+    c.on_text(&host_changed(3, &[2, 3], 1, 2, 2, None), 1.0);
+    assert!(events(&c.drain()).is_empty() && c.room().is_none());
+    // Joined again: the news of the old seat doesn't touch the new one.
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    c.on_text(&json!({"t": "ok", "id": id, "room": ho_room(4, &[2, 4], 2, 2)}).to_string(), 2.0);
+    c.drain();
+    c.on_text(&host_changed(3, &[2, 3], 1, 2, 3, None), 3.0);
+    assert!(events(&c.drain()).is_empty());
+    assert_eq!(c.me(), Some(4));
+}
+
+#[test]
+fn a_game_that_cant_host_hears_a_room_update_only() {
+    let mut c = core(true);
+    online(&mut c, "ws");
+    let id = c.join("ABCDE", "game", "", Value::Null);
+    c.on_text(&json!({"t": "ok", "id": id, "room": ho_room(3, &[1, 2, 3], 1, 1)}).to_string(), 0.0);
+    c.drain();
+    c.on_text(LEFT_1, 1.0);
+    c.on_text(&json!({"t": "room_updated", "room": ho_room(3, &[2, 3], 2, 2)}).to_string(), 1.0);
+    let ev = events(&c.drain());
+    assert!(ev.iter().any(|e| matches!(e, Event::RoomUpdated { room } if room.host == 2)));
+    assert!(c.linked(2));
+    // Nor at a resume.
+    let ev = resume(&mut c, 10_000.0, ho_room(3, &[3, 4], 4, 3));
+    assert!(ev.iter().all(|e| !matches!(e, Event::HostChanged { .. })), "{ev:?}");
+    assert_eq!(c.room().unwrap().host, 4);
+}
+
+#[test]
+fn close_room_ends_a_handover_room_on_every_way_a_leave_goes() {
+    let mut c = ho_member(1);
+    c.tick(1_000.0);
+    let id = c.close_room();
+    let sent = texts(&c.drain());
+    assert!(sent.contains(&json!({"t": "leave", "code": "ABCDE", "mid": 1, "id": id, "close": true})), "{sent:?}");
+    // No ack: the POST says it too.
+    c.tick(1_000.0 + LEAVE_ACK_MS);
+    assert_eq!(posts(&c.drain())[0].1["close"], true);
+    // So does the leave at a resume that finds the room still held.
+    c.on_leave_posted(false);
+    c.request(Req::Other, json!({"t": "ping"}));
+    c.parked = false;
+    c.on_socket_closed(9_000.0);
+    c.tick(9_500.0);
+    c.on_socket_open(9_500.0);
+    c.drain();
+    c.on_text(&json!({"t": "welcome", "resumed": true, "relay": "ws", "ice_servers": [], "leave_ack": true, "room": ho_room(1, &[1, 2, 3], 1, 1)}).to_string(), 9_500.0);
+    let again = texts(&c.drain());
+    assert!(again.iter().any(|t| t["t"] == "leave" && t["close"] == true), "{again:?}");
+
+    // A leave never says it, nor close_room from who isn't host or in an ordinary room.
+    let frame = |c: &mut Core, close: bool| {
+        if close { c.close_room() } else { c.leave() };
+        texts(&c.drain()).into_iter().find(|t| t["t"] == "leave").unwrap()
+    };
+    assert!(frame(&mut ho_member(1), false).get("close").is_none());
+    assert!(frame(&mut ho_member(2), true).get("close").is_none());
+    assert!(frame(&mut leave_host(true), true).get("close").is_none());
+}
+
+/// The whole party: the host leaves, news arrives in this order of members.
+fn party_hands_over(t: Topology, order: &[u16]) -> Party {
+    let mut p = party(Some(t), None);
+    p.cores.remove(&1);
+    p.host = 2;
+    p.pcs.retain(|(a, b, _)| *a != 1 && *b != 1);
+    let now = p.now;
+    let mids = p.mids();
+    for mid in order {
+        let mut r = ho_room(*mid, &mids, 2, 2);
+        r["topology"] = json!(t.as_str());
+        let c = p.cores.get_mut(mid).unwrap();
+        c.on_text(LEFT_1, now);
+        c.on_text(&json!({"t": "host_changed", "code": "ABCDE", "from": 1, "to": 2, "reason": "left", "epoch": 2, "room": r}).to_string(), now);
+        // The links they build meanwhile reach members that don't know yet.
+        p.pump();
+    }
+    p.run_to(now + 1_000.0);
+    p
+}
+
+#[test]
+fn a_star_party_links_to_its_new_host_whoever_hears_first() {
+    for order in [[3, 4, 5, 6, 7, 8, 2], [2, 3, 4, 5, 6, 7, 8], [5, 2, 8, 3, 7, 4, 6]] {
+        let p = party_hands_over(Topology::Star, &order);
+        assert_star(&p);
+        assert!(p.cores.values().all(|c| c.room().unwrap().host == 2));
+    }
+}
+
+#[test]
+fn a_mesh_party_keeps_its_links() {
+    let before = party(Some(Topology::Mesh), None);
+    let kept: BTreeSet<(u16, u16)> = before.pc_pairs().into_iter().filter(|(a, _)| *a != 1).collect();
+    let mut p = party(Some(Topology::Mesh), None);
+    p.cores.remove(&1);
+    p.pcs.retain(|(a, b, _)| *a != 1 && *b != 1);
+    let mids = p.mids();
+    let now = p.now;
+    for mid in &mids {
+        let c = p.cores.get_mut(mid).unwrap();
+        c.drain();
+        let mut r = ho_room(*mid, &mids, 2, 2);
+        r["topology"] = json!("mesh");
+        c.on_text(LEFT_1, now);
+        c.on_text(&json!({"t": "host_changed", "code": "ABCDE", "from": 1, "to": 2, "reason": "left", "epoch": 2, "room": r}).to_string(), now);
+        let acts = c.drain();
+        assert!(acts.iter().all(|a| !matches!(a, Action::CreatePc { .. }) && !matches!(a, Action::ClosePc { mid, .. } if *mid != 1)), "only links to the old host close");
+    }
+    assert_eq!(p.pc_pairs(), kept);
 }

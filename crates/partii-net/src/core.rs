@@ -184,6 +184,14 @@ pub struct Config {
     /// [`Event::MemberResumed`], and [`Core::away`] / [`Core::back`] work
     /// (off, they answer `Failed { code: "not_enabled" }` and send nothing).
     pub away: bool,
+    /// This game can take over as host (PROTOCOL.md "Host handover"); off by
+    /// default. On, the engine says `caps: ["host_change"]`: in a room made
+    /// with `handover` it may be made host when the host goes, and it hears
+    /// [`Event::HostChanged`]. Turn it on only when your game can carry on as
+    /// host from what every member has. Off, it is never made host, and a
+    /// change of host arrives as [`Event::RoomUpdated`]. Rooms without
+    /// `handover` are the same either way.
+    pub can_host: bool,
     /// Only these paths may carry play (empty: all). For probes and tests
     /// that measure one path on its own (`[Turn]`: relay only, no ws
     /// fallback). Games leave it empty.
@@ -195,7 +203,7 @@ pub struct Config {
     pub no_net_stats: bool,
 }
 
-pub use partii_protocol::room::{Away, AuthErrorCode, IceServer, Member, Room, AWAY_CAP};
+pub use partii_protocol::room::{Away, AuthErrorCode, Handover, IceServer, Member, Room, AWAY_CAP, HOST_CHANGE_CAP};
 
 /// What the game sees. Later versions add events: a `match` needs a `_` arm.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -287,6 +295,22 @@ pub enum Event {
         grace_ms: u64,
     },
     RoomUpdated {
+        room: Room,
+    },
+    /// The room's host left and member `to` is host now (PROTOCOL.md "Host
+    /// handover"): same room, code and members. If `to` is you, take over
+    /// ([`Core::update`] and [`Core::kick`] work now; to be in the open
+    /// lobbies, send an `update` with a listing). Only with
+    /// [`Config::can_host`], in a room made with `handover`.
+    ///
+    /// `reason`: `left`, `timeout`, or `missed` when it happened while this
+    /// engine was reconnecting. `MemberLeft` for `from` comes just before
+    /// (`missed`: after). `room.reclaim` is the new host's own token (the old
+    /// host's is dead); after `missed` it follows in a `RoomUpdated`.
+    HostChanged {
+        from: u16,
+        to: u16,
+        reason: String,
         room: Room,
     },
     /// The edge took [`Core::auth`] request `req` (PROTOCOL.md "Signing in on
@@ -403,6 +427,8 @@ struct Leaving {
     /// The seat it is for: joined again, we have another one, and a leave
     /// that lands late must not take that.
     mid: u16,
+    /// End the room for everyone instead of passing the host on.
+    close: bool,
     /// The socket leave's request id (the ack is its reply).
     req: u32,
     started: f64,
@@ -539,6 +565,8 @@ pub struct Core {
     /// that finds the edge still holding it leaves again instead of taking
     /// it back.
     left_code: Option<String>,
+    /// That leave was a [`Core::close_room`].
+    left_close: bool,
     /// How the last leave ended: `Some(true)` the edge has it (acked, or the
     /// POST answered 2xx; an older edge: sent on a live socket),
     /// `Some(false)` not known to have landed, `None` none yet or one on
@@ -590,6 +618,7 @@ impl Core {
             leave_ack: false,
             leaving: None,
             left_code: None,
+            left_close: false,
             leave_landed: None,
             parked: false,
         }
@@ -818,6 +847,9 @@ impl Core {
     /// `create` with room settings from the start: `{"max_members": 32, "kinds": {"game": {"joinable": false}}}`.
     /// No `topology` makes a star ([`Topology`]); `{"topology": "mesh"}` links every member to every other.
     /// `away_grace_ms` (5000–300000, default 30000) sets how long an away member keeps its seat.
+    /// `{"handover": {"kinds": ["game"]}}` passes the host on to a member of those kinds when the host goes,
+    /// instead of closing the room ([`Event::HostChanged`]; members need [`Config::can_host`]). The created
+    /// room says `handover` when the edge took it.
     pub fn create_with(
         &mut self,
         game: &str,
@@ -834,6 +866,10 @@ impl Core {
                     v[k] = x;
                 }
             }
+        }
+        if !v["handover"].is_null() && self.want.is_none() {
+            // The room keeps its topology for whoever is host next, so it has to know ours.
+            v["topology"] = json!(Topology::Star.as_str());
         }
         self.request(Req::Create, v)
     }
@@ -874,7 +910,23 @@ impl Core {
     /// `POST /v1/leave` ([`Action::PostLeave`]). It's over within
     /// `LEAVE_MAX_MS`; [`Core::leaving`] says while it isn't, so a quit
     /// path can wait. An older edge gets the plain `leave` as before.
+    ///
+    /// The host of a room with `handover` passes the role on by leaving;
+    /// [`Core::close_room`] ends the room instead.
     pub fn leave(&mut self) -> u32 {
+        self.leave_or_close(false)
+    }
+
+    /// Host only: leave and end the room for everyone (they hear
+    /// `RoomClosed { reason: "ended" }`), also when it has `handover`. Made
+    /// sure of like [`Core::leave`]. From a member that isn't host, and in a
+    /// room without `handover`, it is a plain `leave`.
+    pub fn close_room(&mut self) -> u32 {
+        let handover = self.is_host() && self.room.as_ref().is_some_and(|r| r.handover.is_some());
+        self.leave_or_close(handover)
+    }
+
+    fn leave_or_close(&mut self, close: bool) -> u32 {
         for (_, id) in std::mem::take(&mut self.join_retry) {
             self.reqs.remove(&id);
         }
@@ -883,6 +935,7 @@ impl Core {
         self.send_net_stats(self.clock, true);
         let seat = self.room.as_ref().map(|r| (r.code.clone(), r.you));
         self.leave_landed = None;
+        self.left_close = close;
         let id = match seat {
             Some((code, mid)) if self.leave_ack => {
                 let id = self.next_req;
@@ -890,12 +943,13 @@ impl Core {
                 let up = self.online();
                 if up {
                     self.reqs.insert(id, Req::Leave);
-                    self.text(json!({"t": "leave", "code": code, "mid": mid, "id": id}));
+                    self.text(leave_frame(&code, json!(mid), id, close));
                 }
                 self.left_code = Some(code.clone());
                 self.leaving = Some(Leaving {
                     code,
                     mid,
+                    close,
                     req: id,
                     started: self.clock,
                     posted: false,
@@ -918,7 +972,11 @@ impl Core {
                     self.left_code = Some(code);
                 }
                 self.leave_landed = Some(self.online());
-                self.request(Req::Other, json!({"t": "leave"}))
+                let mut v = json!({"t": "leave"});
+                if close {
+                    v["close"] = json!(true);
+                }
+                self.request(Req::Other, v)
             }
         };
         self.left_room();
@@ -957,12 +1015,15 @@ impl Core {
             return;
         }
         l.posted = true;
-        let (code, mid) = (l.code.clone(), l.mid);
+        let (code, mid, close) = (l.code.clone(), l.mid, l.close);
         let base = self.http_base();
-        let body = json!({"conn": self.cfg.conn, "key": self.cfg.key, "code": code, "mid": mid}).to_string();
+        let mut body = json!({"conn": self.cfg.conn, "key": self.cfg.key, "code": code, "mid": mid});
+        if close {
+            body["close"] = json!(true);
+        }
         self.out.push_back(Action::PostLeave {
             url: format!("{base}/v1/leave"),
-            body,
+            body: body.to_string(),
         });
     }
 
@@ -1223,6 +1284,10 @@ impl Core {
         caps.push(RELAY_MULTI_CAP);
         // A leave the edge acks, with POST /v1/leave behind it (PROTOCOL.md "Leaving").
         caps.push(LEAVE_ACK_CAP);
+        // This game can be made host (only with `Config::can_host`).
+        if self.cfg.can_host {
+            caps.push(HOST_CHANGE_CAP);
+        }
         let mut hello = json!({"t": "hello", "v": 1, "key": self.cfg.key, "client": self.cfg.client, "caps": caps, "fresh": !self.ever_up});
         if let Some(t) = &self.cfg.player_token {
             hello["player_token"] = json!(t);
@@ -1352,12 +1417,18 @@ impl Core {
             }
             "room_updated" => {
                 if let Ok(mut room) = serde_json::from_value::<Room>(m["room"].clone()) {
-                    room.reclaim = self.room.as_ref().and_then(|r| r.reclaim.clone());
+                    if self.older(&room) {
+                        // Kept for us while we were away, from before the host
+                        // the welcome already told us about.
+                        return;
+                    }
+                    self.keep_reclaim(&mut room);
                     self.room = Some(room.clone());
                     self.emit(Event::RoomUpdated { room });
                     self.room_changed(&m["room"], now);
                 }
             }
+            "host_changed" => self.on_host_changed(&m, now),
             "room_closed" => {
                 self.left_room();
                 self.emit(Event::RoomClosed {
@@ -1377,6 +1448,58 @@ impl Core {
             }
             _ => {}
         }
+    }
+
+    /// Is `room` from before the change of host we know of?
+    fn older(&self, room: &Room) -> bool {
+        self.room
+            .as_ref()
+            .is_some_and(|r| r.code == room.code && room.host_epoch.is_some() && r.host_epoch > room.host_epoch)
+    }
+
+    /// A room view never repeats the reclaim token: keep ours, while we are host.
+    fn keep_reclaim(&self, room: &mut Room) {
+        room.reclaim = self
+            .room
+            .as_ref()
+            .filter(|r| r.host == room.host)
+            .and_then(|r| r.reclaim.clone());
+    }
+
+    /// `host_changed`: the host went and the room lives on under another one.
+    fn on_host_changed(&mut self, m: &Value, now: f64) {
+        let Ok(mut room) = serde_json::from_value::<Room>(m["room"].clone()) else {
+            return;
+        };
+        let Some(cur) = self.room.as_ref().filter(|r| r.code == room.code && r.you == room.you) else {
+            // Another room, or a seat we have left.
+            return;
+        };
+        let reclaim = m["reclaim"].as_str().map(str::to_string);
+        if cur.host_epoch >= room.host_epoch {
+            // Told again, or known from the welcome of a resume: only the
+            // token can be new.
+            if cur.host_epoch == room.host_epoch && reclaim.is_some() && cur.reclaim != reclaim {
+                if let Some(r) = self.room.as_mut() {
+                    r.reclaim = reclaim;
+                    let room = r.clone();
+                    self.emit(Event::RoomUpdated { room });
+                }
+            }
+            return;
+        }
+        let from = m["from"].as_u64().map_or(cur.host, |x| x as u16);
+        room.reclaim = reclaim;
+        self.room = Some(room.clone());
+        self.emit(Event::HostChanged {
+            from,
+            to: room.host,
+            reason: m["reason"].as_str().unwrap_or("left").into(),
+            room,
+        });
+        self.room_changed(&m["room"], now);
+        // Links that stay (a mesh) hear the topology from us from now on.
+        self.announce_all();
     }
 
     fn online_now(&self) -> bool {
@@ -1743,7 +1866,7 @@ impl Core {
                 }
             };
             self.reqs.insert(id, Req::Leave);
-            self.text(json!({"t": "leave", "code": code, "mid": m["room"]["you"], "id": id}));
+            self.text(leave_frame(&code, m["room"]["you"].clone(), id, self.left_close));
             let relay = self.relay.clone();
             self.emit(Event::Online { resumed, relay });
             self.pump_queued(None);
@@ -1772,7 +1895,20 @@ impl Core {
                     self.pump_queued(None);
                     return;
                 }
-                self.room = Some(room);
+                let before = self.room.as_ref().map(|r| (r.host, r.host_epoch));
+                let changed = before
+                    .filter(|(h, e)| room.host_epoch > *e && *h != room.host)
+                    .map(|(h, _)| h);
+                self.room = Some(room.clone());
+                if let (Some(from), true) = (changed, self.cfg.can_host) {
+                    // The host changed while we were away.
+                    self.emit(Event::HostChanged {
+                        from,
+                        to: room.host,
+                        reason: "missed".into(),
+                        room,
+                    });
+                }
                 self.room_changed(&m["room"], now);
                 // Signals sent while we were down may be lost: say it again.
                 self.announce_all();
@@ -1914,7 +2050,7 @@ impl Core {
                 self.add_peer(mid, now);
             }
         } else if let Ok(mut room) = serde_json::from_value::<Room>(m["room"].clone()) {
-            room.reclaim = self.room.as_ref().and_then(|r| r.reclaim.clone());
+            self.keep_reclaim(&mut room);
             self.room = Some(room);
             self.room_changed(&m["room"], now);
         } else if let Ok(member) = serde_json::from_value::<Member>(m["member"].clone()) {
@@ -2674,6 +2810,15 @@ fn relay_frame(mid: u16, chunk: &[Vec<u8>]) -> Vec<u8> {
         f.extend_from_slice(d);
     }
     f
+}
+
+/// A `leave` for one seat of a room, on the socket.
+fn leave_frame(code: &str, mid: Value, id: u32, close: bool) -> Value {
+    let mut v = json!({"t": "leave", "code": code, "mid": mid, "id": id});
+    if close {
+        v["close"] = json!(true);
+    }
+    v
 }
 
 #[cfg(test)]

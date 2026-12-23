@@ -905,7 +905,21 @@ impl Engine {
     /// socket was down), within about 500 ms whatever the network does.
     /// `true` when the edge is known to have it.
     pub fn leave_wait(&self) -> impl std::future::Future<Output = bool> {
-        let p = self.leave_promise();
+        self.leave_done(false)
+    }
+    /// Host only: leave and end the room for everyone, also one with
+    /// `handover` (where `leave` passes the host on). See `Core::close_room`.
+    pub fn close_room(&self) {
+        self.act(|c| {
+            c.close_room();
+        })
+    }
+    /// `close_room`; the future ends as `leave_wait`'s does.
+    pub fn close_room_wait(&self) -> impl std::future::Future<Output = bool> {
+        self.leave_done(true)
+    }
+    fn leave_done(&self, close: bool) -> impl std::future::Future<Output = bool> {
+        let p = self.leave_promise(close);
         async move {
             JsFuture::from(p)
                 .await
@@ -915,14 +929,18 @@ impl Engine {
         }
     }
     /// `leave_wait` as a Promise of a boolean (for `WebEngine::leave`).
-    fn leave_promise(&self) -> js_sys::Promise {
+    fn leave_promise(&self, close: bool) -> js_sys::Promise {
         let sh = self.sh.clone();
         js_sys::Promise::new(&mut |resolve, _reject| {
             if sh.borrow().closed {
                 let _ = resolve.call1(&JsValue::NULL, &JsValue::FALSE);
                 return;
             }
-            sh.borrow_mut().core.leave();
+            if close {
+                sh.borrow_mut().core.close_room();
+            } else {
+                sh.borrow_mut().core.leave();
+            }
             sh.borrow_mut().leave_waiters.push(resolve);
             perform(&sh);
         })
@@ -987,9 +1005,10 @@ pub struct WebEngine {
 
 #[wasm_bindgen]
 impl WebEngine {
-    /// `config`: `{edge, key, conn?, client?, player_token?, no_webrtc?, away?, no_net_stats?}` (JSON).
+    /// `config`: `{edge, key, conn?, client?, player_token?, no_webrtc?, away?, can_host?, no_net_stats?}` (JSON).
     /// Leave `conn` out (faster): the edge mints the session's id, and `conn()` says it once online.
-    /// `"away": true` opts in to the away grace (off by default). `"no_net_stats": true`
+    /// `"away": true` opts in to the away grace (off by default). `"can_host": true`: this game can take
+    /// over as host in a room created with `"handover"` (a `host_changed` event; off by default). `"no_net_stats": true`
     /// stops the room network stats reports (on by default; PROTOCOL.md "Network stats").
     #[wasm_bindgen(constructor)]
     pub fn new(config: &str) -> Result<WebEngine, JsValue> {
@@ -1039,6 +1058,7 @@ impl WebEngine {
 
     /// `create` with room settings as JSON, e.g. `{"max_members":32,"kinds":{"game":{"joinable":false}},"away_grace_ms":60000}`.
     /// Rooms are a star (members link to the host only) unless the settings say `"topology":"mesh"`.
+    /// `"handover":{"kinds":["game"]}` passes the host on when the host goes, instead of closing the room.
     #[wasm_bindgen(js_name = createWith)]
     pub fn create_with(
         &self,
@@ -1084,7 +1104,15 @@ impl WebEngine {
     /// within ~300 ms or the socket was down. Always within about 500 ms, so
     /// a quit path can `await engine.leave()` before closing the page.
     pub fn leave(&self) -> js_sys::Promise {
-        self.e.leave_promise()
+        self.e.leave_promise(false)
+    }
+
+    /// Host only: leave and end the room for everyone (`room_closed`,
+    /// `ended`), also a room with `handover`, where `leave()` passes the host
+    /// on. Returns a Promise like `leave()`'s.
+    #[wasm_bindgen(js_name = closeRoom)]
+    pub fn close_room(&self) -> js_sys::Promise {
+        self.e.leave_promise(true)
     }
 
     /// The session's id (`conn`): the config's, or the one the edge minted

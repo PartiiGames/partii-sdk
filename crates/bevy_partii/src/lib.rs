@@ -240,6 +240,7 @@ fn pump_rooms(
                     | E::Joined { room, .. }
                     | E::RoomUpdated { room }
                     | E::Updated { room, .. }
+                    | E::HostChanged { room, .. }
                     | E::Resumed { room } => rooms.room = Some(room.clone()),
                     E::RoomClosed { .. } => rooms.room = None,
                     _ => {}

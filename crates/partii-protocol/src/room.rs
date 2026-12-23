@@ -83,6 +83,18 @@ pub struct Away {
     pub until: u64,
 }
 
+/// The hello capability of an engine that hears `host_changed` and whose game
+/// can take over as host (PROTOCOL.md "Host handover").
+pub const HOST_CHANGE_CAP: &str = "host_change";
+
+/// A room's `handover` setting: it passes its host on when the host goes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Handover {
+    /// The member kinds that may become host, e.g. `["game"]`.
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
 /// Derives `Default` for the same reason as [`Member`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Room {
@@ -108,6 +120,18 @@ pub struct Room {
     /// Only engines that opted in (hello `caps: ["away"]`) see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away_grace_ms: Option<u64>,
+    /// Set when the room passes its host on (create's `handover`; an edge from
+    /// before it leaves this out, and the room then closes with its host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Handover>,
+    /// Handover rooms: 1 for the room's maker, one more at every change of
+    /// host. Put it in what you send as host, so a member can tell a new
+    /// host's message that overtook the news from an old host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_epoch: Option<u32>,
+    /// Handover rooms: `"star"` or `"mesh"`, as the host set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<String>,
     #[serde(default)]
     pub meta: Value,
     pub members: Vec<Member>,

@@ -42,7 +42,12 @@ enum Cmd {
     },
     Leave,
     /// Leave and say when it's over: whether the edge is known to have it.
-    LeaveWait(async_channel::Sender<bool>),
+    LeaveWait {
+        reply: async_channel::Sender<bool>,
+        close: bool,
+    },
+    /// `leave` that ends the room for everyone.
+    CloseRoom,
     Update {
         patch: Value,
         reply: async_channel::Sender<u32>,
@@ -243,13 +248,25 @@ impl Engine {
     pub fn leave(&self) {
         let _ = self.cmd.try_send(Cmd::Leave);
     }
+    /// Host only: leave and end the room for everyone, also one with
+    /// `handover` (where `leave` passes the host on). See `Core::close_room`.
+    pub fn close_room(&self) {
+        let _ = self.cmd.try_send(Cmd::CloseRoom);
+    }
+    /// `close_room`, waiting for it like `leave_wait`.
+    pub fn close_room_wait(&self) -> bool {
+        self.wait_for(|tx| Cmd::LeaveWait { reply: tx, close: true })
+    }
     /// Leave the room and wait until the leave is over: acked on the socket,
     /// or sent by `POST /v1/leave` when no ack came within ~300 ms or the
     /// socket was down. Bounded: returns within about 500 ms (`LEAVE_MAX_MS`)
     /// whatever the network does. `true` when the edge is known to have it.
     pub fn leave_wait(&self) -> bool {
+        self.wait_for(|tx| Cmd::LeaveWait { reply: tx, close: false })
+    }
+    fn wait_for(&self, cmd: impl FnOnce(async_channel::Sender<bool>) -> Cmd) -> bool {
         let (tx, rx) = async_channel::bounded(1);
-        if self.cmd.try_send(Cmd::LeaveWait(tx)).is_err() {
+        if self.cmd.try_send(cmd(tx)).is_err() {
             return false;
         }
         let deadline = Duration::from_millis(LEAVE_MAX_MS as u64 + 150);
@@ -378,7 +395,8 @@ async fn actor(
                 Ok(Cmd::Create { game, kind, name, meta, settings, reply }) => { let _ = reply.try_send(core.create_with(&game, &kind, &name, meta, settings)); }
                 Ok(Cmd::Join { code, kind, name, meta, settings, reply }) => { let _ = reply.try_send(core.join_with(&code, &kind, &name, meta, settings)); }
                 Ok(Cmd::Leave) => { core.leave(); }
-                Ok(Cmd::LeaveWait(reply)) => { core.leave(); leave_waiters.push(reply); }
+                Ok(Cmd::CloseRoom) => { core.close_room(); }
+                Ok(Cmd::LeaveWait { reply, close }) => { if close { core.close_room() } else { core.leave() }; leave_waiters.push(reply); }
                 Ok(Cmd::Update { patch, reply }) => { let _ = reply.try_send(core.update(patch)); }
                 Ok(Cmd::Kick(m)) => { core.kick(m); }
                 Ok(Cmd::MemberUpdate { name, meta, reply }) => { let _ = reply.try_send(core.member_update(name.as_deref(), meta)); }
@@ -690,8 +708,15 @@ fn apply_other(
         Cmd::Leave => {
             core.leave();
         }
-        Cmd::LeaveWait(reply) => {
-            core.leave();
+        Cmd::CloseRoom => {
+            core.close_room();
+        }
+        Cmd::LeaveWait { reply, close } => {
+            if close {
+                core.close_room();
+            } else {
+                core.leave();
+            }
             leave_waiters.push(reply);
         }
         Cmd::Update { patch, reply } => {
