@@ -389,6 +389,9 @@ pub enum Action {
 #[derive(Debug, Clone)]
 struct Leaving {
     code: String,
+    /// The seat it is for: joined again, we have another one, and a leave
+    /// that lands late must not take that.
+    mid: u16,
     /// The socket leave's request id (the ack is its reply).
     req: u32,
     started: f64,
@@ -863,20 +866,21 @@ impl Core {
         self.joins.clear();
         // The links' last numbers, while the edge still knows our room.
         self.send_net_stats(self.clock, true);
-        let code = self.room.as_ref().map(|r| r.code.clone());
+        let seat = self.room.as_ref().map(|r| (r.code.clone(), r.you));
         self.leave_landed = None;
-        let id = match code {
-            Some(code) if self.leave_ack => {
+        let id = match seat {
+            Some((code, mid)) if self.leave_ack => {
                 let id = self.next_req;
                 self.next_req += 1;
                 let up = self.online();
                 if up {
                     self.reqs.insert(id, Req::Leave);
-                    self.text(json!({"t": "leave", "code": code, "id": id}));
+                    self.text(json!({"t": "leave", "code": code, "mid": mid, "id": id}));
                 }
                 self.left_code = Some(code.clone());
                 self.leaving = Some(Leaving {
                     code,
+                    mid,
                     req: id,
                     started: self.clock,
                     posted: false,
@@ -895,8 +899,8 @@ impl Core {
                 // An older edge (or no room): the plain leave as before. A
                 // resume that finds the left room still held leaves it again
                 // (`welcome`), whatever the edge.
-                if other.is_some() {
-                    self.left_code = other;
+                if let Some((code, _)) = other {
+                    self.left_code = Some(code);
                 }
                 self.leave_landed = Some(self.online());
                 self.request(Req::Other, json!({"t": "leave"}))
@@ -938,9 +942,9 @@ impl Core {
             return;
         }
         l.posted = true;
-        let code = l.code.clone();
+        let (code, mid) = (l.code.clone(), l.mid);
         let base = self.http_base();
-        let body = json!({"conn": self.cfg.conn, "key": self.cfg.key, "code": code}).to_string();
+        let body = json!({"conn": self.cfg.conn, "key": self.cfg.key, "code": code, "mid": mid}).to_string();
         self.out.push_back(Action::PostLeave {
             url: format!("{base}/v1/leave"),
             body,
@@ -1720,7 +1724,7 @@ impl Core {
                 }
             };
             self.reqs.insert(id, Req::Leave);
-            self.text(json!({"t": "leave", "code": code, "id": id}));
+            self.text(json!({"t": "leave", "code": code, "mid": m["room"]["you"], "id": id}));
             let relay = self.relay.clone();
             self.emit(Event::Online { resumed, relay });
             self.pump_queued(None);

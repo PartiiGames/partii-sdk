@@ -2894,7 +2894,7 @@ fn leave_on_an_acking_edge_sends_the_code_and_ends_on_the_ack() {
     let id = c.leave();
     let acts = c.drain();
     let sent = texts(&acts);
-    assert_eq!(sent, vec![json!({"t": "leave", "code": "ABCDE", "id": id})]);
+    assert_eq!(sent, vec![json!({"t": "leave", "code": "ABCDE", "mid": 1, "id": id})]);
     assert!(c.room().is_none(), "out of the room at once");
     assert!(c.leaving());
     assert_eq!(c.leave_landed(), None);
@@ -2920,7 +2920,7 @@ fn leave_without_an_ack_posts_once_after_300_ms_and_is_over_by_500() {
     let p = posts(&c.drain());
     assert_eq!(p.len(), 1);
     assert_eq!(p[0].0, "https://edge.example/v1/leave");
-    assert_eq!(p[0].1, json!({"conn": "c".repeat(20), "key": "pk", "code": "ABCDE"}));
+    assert_eq!(p[0].1, json!({"conn": "c".repeat(20), "key": "pk", "code": "ABCDE", "mid": 1}));
     c.tick(1_000.0 + LEAVE_ACK_MS + 50.0);
     assert!(posts(&c.drain()).is_empty(), "once");
     assert!(c.leaving());
@@ -2972,6 +2972,23 @@ fn leave_posts_at_once_when_the_socket_is_down_or_drops() {
 }
 
 #[test]
+fn a_leave_posted_after_a_rejoin_names_the_old_seat() {
+    // The leave's ack never comes and the game joins the same code again at once:
+    // the POST 300 ms later is for the seat it left, not the new one.
+    let mut c = leave_host(true);
+    c.tick(1_000.0);
+    c.leave();
+    let id = c.join("ABCDE", "game", "H", Value::Null);
+    c.on_text(&json!({"t": "ok", "id": id, "room": room(3, &[2, 3])}).to_string(), 1_050.0);
+    c.drain();
+    c.tick(1_000.0 + LEAVE_ACK_MS);
+    let p = posts(&c.drain());
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].1["mid"], 1);
+    assert_eq!(c.room().map(|r| r.you), Some(3), "still in the new seat");
+}
+
+#[test]
 fn an_error_reply_to_the_leave_posts_it() {
     let mut c = leave_host(true);
     c.tick(1_000.0);
@@ -3007,6 +3024,7 @@ fn a_resume_that_finds_the_left_room_leaves_it_again_instead_of_taking_it_back()
     let leaves: Vec<&Value> = sent.iter().filter(|t| t["t"] == "leave").collect();
     assert_eq!(leaves.len(), 1);
     assert_eq!(leaves[0]["code"], "ABCDE");
+    assert_eq!(leaves[0]["mid"], 1, "the seat the edge still holds");
     assert!(c.room().is_none());
     let ev = events(&acts);
     assert!(ev.iter().all(|e| !matches!(e, Event::Resumed { .. })), "{ev:?}");
@@ -3496,7 +3514,7 @@ fn the_leave_post_carries_the_minted_conn() {
     c.tick(1_000.0 + LEAVE_ACK_MS);
     let p = posts(&c.drain());
     assert_eq!(p.len(), 1);
-    assert_eq!(p[0].1, json!({"conn": MINTED, "key": "pk", "code": "ABCDE"}));
+    assert_eq!(p[0].1, json!({"conn": MINTED, "key": "pk", "code": "ABCDE", "mid": 1}));
 }
 
 // ── An edge from before minting (400 to a connect with no conn) ──
