@@ -133,6 +133,8 @@ struct State {
     view: u64,
     /// The first view of the player who plays now: an earlier write is another player's.
     view_from: u64,
+    /// Whose an achievement earned now is (`QueuedAchievement::player`), signed in or not yet.
+    earner: Option<String>,
     /// Achievement ids unlocked (as partii has them, plus this session's).
     achieved: std::collections::HashSet<String>,
     /// Achievements partii just confirmed as newly unlocked, for `take_unlocked`.
@@ -197,6 +199,37 @@ struct QueuedAchievement {
     id: String,
     progress: Option<u64>,
     at: u64,
+    /// Who earned it: a player id, or `DEVICE` for this device's guest before its first answer.
+    /// None (queued by an older version): whoever signs in next.
+    #[serde(default)]
+    player: Option<String>,
+}
+
+const DEVICE: &str = "device";
+
+/// The player a token is for (`pt_<claims in base64url>.<signature>`), so what's earned offline has
+/// an owner. Only read, never trusted: the platform checks the token itself.
+fn token_player(token: &str) -> Option<String> {
+    let claims = token.strip_prefix("pt_")?.split('.').next()?;
+    let (mut bytes, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for b in claims.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | v as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            bytes.push((bits >> n) as u8);
+        }
+    }
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims["pid"].as_str().map(str::to_string)
 }
 
 pub struct Account {
@@ -319,7 +352,7 @@ fn call(c: &Client, id: &str, body: Option<Value>) -> Result<(u16, Value), Strin
 /// Keep what a sign-in answer says about the player. Someone else than before: nothing of the
 /// last player's stays, unless they merged into this one (then the saves are this player's too).
 /// Only the worker calls it, together with changing its token. True: someone else, not merged.
-fn signed_in(st: &Mutex<State>, v: &Value, merged: bool) -> bool {
+fn signed_in(st: &Mutex<State>, v: &Value, merged: bool, queue: &Path) -> bool {
     let mut s = lock(st);
     let new = v["player"]["id"].as_str();
     let changed = new.is_some() && s.player_id.is_some() && s.player_id.as_deref() != new;
@@ -340,7 +373,17 @@ fn signed_in(st: &Mutex<State>, v: &Value, merged: bool) -> bool {
     if let Some(t) = v["player_token"].as_str() {
         s.player_token = Some(t.to_string());
     }
-    if let Some(id) = v["player"]["id"].as_str() {
+    if let Some(id) = new {
+        // What the player until now earned goes along with them: a guest who got an id or merged.
+        // Someone else's stays queued for when they are back.
+        let before = s.earner.replace(id.to_string());
+        let mut q = read_queue(queue);
+        for a in &mut q {
+            if a.player.is_none() || (!(changed && !merged) && a.player == before) {
+                a.player = Some(id.to_string());
+            }
+        }
+        write_queue(queue, &q);
         s.player_id = Some(id.to_string());
     }
     if let Some(p) = v["player"]["providers"].as_array() {
@@ -389,6 +432,10 @@ impl Account {
             .data_dir
             .join(format!("partii-achievements-{}.json", slot_for(&cfg.game)));
         let ach_path = achievements_path.clone();
+        lock(&st).earner = match &cfg.player_token {
+            Some(token) => token_player(token),
+            None => Some(DEVICE.into()),
+        };
         // Offline: last week's entitlements still unlock.
         if let Some(c) = std::fs::read_to_string(&cache_path)
             .ok()
@@ -449,7 +496,7 @@ impl Account {
                                 c.player_token = v["player_token"].as_str().map(str::to_string);
                             }
                             if c.player_token.is_some() {
-                                signed_in(&shared, &v, false);
+                                signed_in(&shared, &v, false, &ach_path);
                                 break;
                             }
                             "sign-in refused".to_string()
@@ -459,6 +506,7 @@ impl Account {
                         Ok((401, _)) if stored => {
                             c.player_token = None;
                             someone_else = true;
+                            lock(&shared).earner = Some(DEVICE.into());
                             continue;
                         }
                         // Refused, and asking again won't help. 401: the key is missing or revoked.
@@ -497,7 +545,7 @@ impl Account {
                                 .as_str()
                                 .map(str::to_string)
                                 .or(c.player_token.take());
-                            someone_else |= signed_in(&shared, &v, v["merged"] == true);
+                            someone_else |= signed_in(&shared, &v, v["merged"] == true, &ach_path);
                             refused = None;
                         }
                     }
@@ -505,7 +553,7 @@ impl Account {
                 lock(&shared).player_token = c.player_token.clone();
                 if lock(&shared).providers.is_none() {
                     if let Ok(v) = c.json("playersMe", &[], None) {
-                        signed_in(&shared, &v, false);
+                        signed_in(&shared, &v, false, &ach_path);
                     }
                 }
                 refresh(&c, &cfg.game, &shared, &cache_path);
@@ -666,7 +714,8 @@ impl Account {
                             let out = match c.json("playersLogin", &[], Some(body)) {
                                 Ok(v) if v["ok"] == true => {
                                     c.player_token = v["player_token"].as_str().map(str::to_string);
-                                    let someone_else = signed_in(&shared, &v, v["merged"] == true);
+                                    let someone_else =
+                                        signed_in(&shared, &v, v["merged"] == true, &ach_path);
                                     after_login(&c, &cfg, &shared, &cache_path);
                                     sync_achievements(&c, &cfg.game, &shared, &ach_path);
                                     new_view(&mut lock(&shared), someone_else);
@@ -721,7 +770,7 @@ impl Account {
                         }
                         Job::SignedIn(v, merged) => {
                             c.player_token = v["player_token"].as_str().map(str::to_string);
-                            let someone_else = signed_in(&shared, &v, merged);
+                            let someone_else = signed_in(&shared, &v, merged, &ach_path);
                             after_login(&c, &cfg, &shared, &cache_path);
                             sync_achievements(&c, &cfg.game, &shared, &ach_path);
                             let mut s = lock(&shared);
@@ -999,7 +1048,8 @@ impl Account {
     }
     /// Unlock an achievement (its id from `partii achievements set`). Safe to
     /// call every time it's earned: it's sent once, queued on disk while
-    /// offline, and `achieved` is true at once.
+    /// offline, and `achieved` is true at once. It stays the player's who earned
+    /// it: if someone else signs in first, it waits until they are back.
     pub fn unlock_achievement(&self, id: &str) {
         self.queue_achievement(id, None);
     }
@@ -1019,11 +1069,15 @@ impl Account {
                 s.achieved.insert(id.to_string());
             }
             let mut q = read_queue(&self.achievements_path);
-            q.retain(|a| !(a.id == id && progress.is_some() && a.progress.is_some()));
+            let player = s.earner.clone();
+            q.retain(|a| {
+                !(a.id == id && a.player == player && progress.is_some() && a.progress.is_some())
+            });
             q.push(QueuedAchievement {
                 id: id.to_string(),
                 progress,
                 at: now_ms(),
+                player,
             });
             write_queue(&self.achievements_path, &q);
         }
@@ -1061,7 +1115,7 @@ fn write_queue(path: &Path, q: &[QueuedAchievement]) {
     }
 }
 
-/// Send queued achievements in order. Answered ones leave the queue (refusals
+/// Send this player's queued achievements in order. Answered ones leave the queue (refusals
 /// too: an id the game doesn't define won't start working by retrying); a
 /// network failure keeps the rest for later.
 fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
@@ -1069,7 +1123,12 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
         return;
     }
     loop {
-        let Some(a) = read_queue(path).first().cloned() else {
+        let next = {
+            let s = lock(st);
+            let mut q = read_queue(path).into_iter();
+            q.find(|a| a.player.is_some() && a.player == s.player_id)
+        };
+        let Some(a) = next else {
             return;
         };
         let mut body = json!({ "at": a.at });
@@ -1095,7 +1154,10 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
         }
         // The game may have queued more meanwhile: drop just the one sent.
         let mut q = read_queue(path);
-        if let Some(i) = q.iter().position(|d| d.id == a.id && d.at == a.at) {
+        if let Some(i) = q
+            .iter()
+            .position(|d| d.id == a.id && d.at == a.at && d.player == a.player)
+        {
             q.remove(i);
         }
         write_queue(path, &q);
@@ -1878,8 +1940,8 @@ mod tests {
                     let lower = h.to_ascii_lowercase();
                     if let Some(v) = lower.strip_prefix("content-length:") {
                         len = v.trim().parse().unwrap_or(0);
-                    } else if let Some(v) = lower.strip_prefix("authorization: bearer ") {
-                        token = v.trim().to_string();
+                    } else if lower.starts_with("authorization: bearer ") {
+                        token = h[22..].trim().to_string();
                     }
                 }
                 let mut body = vec![0; len];
@@ -2173,6 +2235,181 @@ mod tests {
         *refuse.lock().unwrap() = None;
         until("answered", || a.pending_writes() == 0);
         assert_eq!(write("{}"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A token for this player, as the platform makes them.
+    fn token_for(player: &str) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let claims = json!({ "pid": player, "exp": 1 }).to_string();
+        let mut out = String::from("pt_");
+        for c in claims.as_bytes().chunks(3) {
+            let n = c.iter().fold(0u32, |n, b| (n << 8) | *b as u32) << (8 * (3 - c.len()));
+            for i in 0..=c.len() {
+                out.push(ABC[(n >> (18 - 6 * i)) as usize & 63] as char);
+            }
+        }
+        out + ".sig"
+    }
+
+    #[test]
+    fn a_token_names_its_player() {
+        for id in ["p_ada", "p_ad", "p_a", "p_2nnl"] {
+            assert_eq!(token_player(&token_for(id)).as_deref(), Some(id));
+        }
+        assert_eq!(token_player("pt_guest"), None);
+        assert_eq!(token_player("nonsense"), None);
+    }
+
+    /// Partii for the achievements tests: the guest is p_guest, any token is its player's ("ended"
+    /// ones answer 401), and a login is p_ada's. Unlocks land in `got` as "player achievement".
+    fn unlocks(
+        got: Arc<Mutex<Vec<String>>>,
+        ended: Option<String>,
+        merged: bool,
+    ) -> impl Fn(&str, &str, &Value) -> (u16, Value) {
+        move |call, token, _| {
+            let player = |id: &str| json!({ "id": id, "providers": ["device"] });
+            let path = call.split_once(' ').unwrap().1;
+            if path == "/v1/players/guest" {
+                let t = token_for("p_guest");
+                return (
+                    200,
+                    json!({ "ok": true, "player": player("p_guest"), "player_token": t }),
+                );
+            }
+            if ended.as_deref() == Some(token) {
+                return no(401, "unauthorized");
+            }
+            let me = token_player(token).unwrap_or_default();
+            if path == "/v1/players/login" {
+                let t = token_for("p_ada");
+                return (
+                    200,
+                    json!({ "ok": true, "player": player("p_ada"), "player_token": t, "merged": merged }),
+                );
+            }
+            if path == "/v1/players/me" {
+                return (200, json!({ "ok": true, "player": player(&me) }));
+            }
+            if path.ends_with("/unlock") {
+                let a = path.split("/achievements/").nth(1).unwrap();
+                got.lock()
+                    .unwrap()
+                    .push(format!("{me} {}", a.split('/').next().unwrap()));
+                return (200, json!({ "ok": true, "unlocked": true, "newly": true }));
+            }
+            (
+                200,
+                json!({ "ok": true, "entitlements": [], "achievements": [], "items": [] }),
+            )
+        }
+    }
+
+    /// The game on this device (`dir`), with this token.
+    fn launch(dir: &Path, edge: &str, token: Option<String>) -> Account {
+        Account::start(AccountConfig {
+            edge: edge.into(),
+            key: Some("pk_x".into()),
+            player_token: token,
+            game: "g".into(),
+            data_dir: dir.into(),
+            analytics: false,
+            ..AccountConfig::default()
+        })
+    }
+
+    const OFFLINE: &str = "http://127.0.0.1:9";
+
+    fn new_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("partii-account-{name}-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_offline_achievement_waits_for_the_player_who_earned_it() {
+        let dir = new_dir("earner");
+        // Sam plays offline, then a guest does.
+        launch(&dir, OFFLINE, Some(token_for("p_sam"))).unlock_achievement("sams");
+        launch(&dir, OFFLINE, None).unlock_achievement("guests");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (edge, _) = fake(unlocks(got.clone(), None, false));
+        // Ada is next, online: nothing the others earned goes to Ada.
+        let a = launch(&dir, &edge, Some(token_for("p_ada")));
+        a.unlock_achievement("adas");
+        until("ready", || a.ready() && got.lock().unwrap().len() == 1);
+        assert_eq!(*got.lock().unwrap(), ["p_ada adas"]);
+        assert!(!a.achieved("sams") && !a.achieved("guests"));
+        // Then the guest, then Sam: each gets their own.
+        let g = launch(&dir, &edge, None);
+        until("ready", || g.ready());
+        assert_eq!(got.lock().unwrap()[1..], ["p_guest guests"]);
+        let s = launch(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || s.ready());
+        assert_eq!(got.lock().unwrap()[2..], ["p_sam sams"]);
+        assert!(!dir.join("partii-achievements-g.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_ended_sign_ins_achievements_never_go_to_the_guest() {
+        let dir = new_dir("ended-earner");
+        let sam = token_for("p_sam");
+        launch(&dir, OFFLINE, Some(sam.clone())).unlock_achievement("sams");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (edge, _) = fake(unlocks(got.clone(), Some(sam), false));
+        let a = launch(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || a.ready());
+        assert_eq!(a.player_id().as_deref(), Some("p_guest"));
+        a.unlock_achievement("guests");
+        until("sent", || !got.lock().unwrap().is_empty());
+        assert_eq!(*got.lock().unwrap(), ["p_guest guests"]);
+        assert_eq!(
+            read_queue(&dir.join("partii-achievements-g.json"))[0]
+                .player
+                .as_deref(),
+            Some("p_sam")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_guests_achievements_go_along_only_when_they_merge() {
+        for merged in [true, false] {
+            let dir = new_dir(if merged { "merges" } else { "stays" });
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let up = unlocks(got.clone(), None, merged);
+            // The guest's unlock can't be sent: Partii fails it until the guest signs in as Ada.
+            let (edge, _) = fake(move |call, token, body| {
+                if call.ends_with("/unlock") && token == token_for("p_guest") {
+                    return no(500, "internal");
+                }
+                up(call, token, body)
+            });
+            let a = launch(&dir, &edge, None);
+            until("ready", || a.ready());
+            a.unlock_achievement("first");
+            a.login("email", json!({}));
+            until("login", || a.take_login() == Some(Ok(())));
+            assert_eq!(a.player_id().as_deref(), Some("p_ada"));
+            let want: &[&str] = if merged { &["p_ada first"] } else { &[] };
+            assert_eq!(*got.lock().unwrap(), want);
+            assert_eq!(a.achieved("first"), merged);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_older_versions_queue_goes_to_whoever_signs_in_next() {
+        let dir = new_dir("older");
+        let queue = dir.join("partii-achievements-g.json");
+        std::fs::write(&queue, r#"[{"id":"old","progress":null,"at":1}]"#).unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (edge, _) = fake(unlocks(got.clone(), None, false));
+        let a = launch(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || a.ready());
+        assert_eq!(*got.lock().unwrap(), ["p_sam old"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
