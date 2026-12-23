@@ -1,14 +1,16 @@
 //! What an ICE candidate may say about the player's network before it leaves
-//! the engine (and as it arrives): no raw private address. partii-backend,
-//! 2026-12-08: host candidates carried the player's LAN address to the other
-//! players' page script. The edge's signalling applies the same rules
-//! (partii's `platform/edge/src/candidates.ts`); both are tested against one
-//! table (`tests/ice-candidates.json`, the edge keeps a copy).
+//! the engine (and as it arrives). The edge's signalling applies the same
+//! rules, tested against the same table (`tests/ice-candidates.json`), plus
+//! one only it can: a home LAN's address goes only to a player who connects
+//! from the same public address, so two players at home connect directly and
+//! nobody else learns it. The engine can't tell who that is, so it sends LAN
+//! host candidates and leaves the choice to the edge.
 //!
-//! - A candidate whose address is a raw private IP is dropped: 10/8,
-//!   172.16/12, 192.168/16, CGNAT 100.64/10, link-local 169.254/16 and
-//!   fe80::/10, loopback, ULA fc00::/7 (and site-local fec0::/10, `0.0.0.0/8`,
-//!   `::`, and IPv4-mapped forms of these).
+//! - A host candidate on a home LAN's address (10/8, 172.16/12, 192.168/16,
+//!   ULA fc00::/7) is kept, for the edge to pass on or drop.
+//! - Any other raw private address is dropped: CGNAT 100.64/10, link-local
+//!   169.254/16 and fe80::/10, loopback, site-local fec0::/10, `0.0.0.0/8`,
+//!   `::`, and IPv4-mapped forms of all of these.
 //! - An mDNS name (`<uuid>.local`), and srflx, prflx and relay candidates
 //!   with public addresses are kept.
 //! - A private `raddr` (srflx and relay carry the host address there once a
@@ -17,9 +19,6 @@
 //! - A candidate that doesn't parse is dropped.
 //! - In SDP, `a=candidate` lines get the same rules, and a private address
 //!   in `c=`, `o=` and `a=rtcp:` lines becomes `0.0.0.0`.
-//!
-//! Two players on one LAN then have no direct host path: they connect over
-//! srflx (hairpin), TURN or the WebSocket relay. That is the accepted cost.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -88,6 +87,15 @@ pub fn private_ip(s: &str) -> bool {
     }
 }
 
+/// An address a home LAN gives out.
+fn lan_ip(s: &str) -> bool {
+    match ip(s) {
+        Some(IpAddr::V4(a)) => a.is_private(),
+        Some(IpAddr::V6(a)) => (a.segments()[0] & 0xfe00) == 0xfc00,
+        None => false,
+    }
+}
+
 /// `0.0.0.0` or `::`: an address already hidden.
 fn unspecified(s: &str) -> bool {
     ip(s).is_some_and(|a| a.is_unspecified())
@@ -136,9 +144,10 @@ pub fn filter_candidate(line: &str) -> Verdict {
     if !ok {
         return Verdict::Drop;
     }
-    // The address: an IP that isn't private, or an mDNS name.
+    // The address: a public IP, a LAN's on a host candidate, or an mDNS name.
+    let lan_host = t[7] == "host" && lan_ip(&t[4]);
     match ip(&t[4]) {
-        Some(_) if private_ip(&t[4]) => return Verdict::Drop,
+        Some(_) if private_ip(&t[4]) && !lan_host => return Verdict::Drop,
         Some(_) => {}
         None if mdns(&t[4]) => {}
         None => return Verdict::Drop,
@@ -265,6 +274,8 @@ mod tests {
     use super::*;
 
     /// The table both implementations pass (the edge's test reads its copy).
+    /// `lan`, where a case has it, is the answer between players on one
+    /// network, which is what the engine sends.
     #[test]
     fn the_shared_table() {
         let table: serde_json::Value =
@@ -273,7 +284,7 @@ mod tests {
         for case in table["candidates"].as_array().unwrap() {
             let input = case["in"].as_str().unwrap();
             let got = filter_candidate(input);
-            match case["out"].as_str().unwrap() {
+            match case.get("lan").unwrap_or(&case["out"]).as_str().unwrap() {
                 "keep" => assert_eq!(got, Verdict::Keep, "{input}"),
                 "drop" => assert_eq!(got, Verdict::Drop, "{input}"),
                 "rewrite" => assert_eq!(
@@ -289,7 +300,7 @@ mod tests {
             let input = case["in"].as_str().unwrap();
             assert_eq!(
                 filter_sdp(input),
-                case["out"].as_str().unwrap(),
+                case.get("lan").unwrap_or(&case["out"]).as_str().unwrap(),
                 "{}",
                 case["name"]
             );
@@ -302,7 +313,9 @@ mod tests {
     fn signals() {
         use serde_json::json;
         let host = json!({"type": "cand", "cand": {"candidate": "candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host generation 0", "sdpMid": "0"}});
-        assert_eq!(filter_signal(host), None);
+        assert_eq!(filter_signal(host.clone()), Some(host));
+        let loopback = json!({"type": "cand", "cand": {"candidate": "candidate:1 1 udp 2122260223 127.0.0.1 50000 typ host", "sdpMid": "0"}});
+        assert_eq!(filter_signal(loopback), None);
         let mdns = json!({"type": "cand", "cand": {"candidate": "candidate:1 1 udp 2122260223 4b4f2a4e-1c1d-4a4b-9f5e-1234567890ab.local 50000 typ host", "sdpMid": "0"}});
         assert_eq!(filter_signal(mdns.clone()), Some(mdns));
         let end = json!({"type": "cand", "cand": {"candidate": "", "sdpMid": "0"}});
@@ -315,7 +328,7 @@ mod tests {
         let offer = json!({"type": "offer", "sdp": "v=0\r\no=- 1 2 IN IP4 192.168.0.2\r\nc=IN IP4 10.1.2.3\r\na=candidate:1 1 udp 1 10.0.0.1 9 typ host\r\n"});
         assert_eq!(
             filter_signal(offer).unwrap()["sdp"],
-            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\nc=IN IP4 0.0.0.0\r\n"
+            "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\nc=IN IP4 0.0.0.0\r\na=candidate:1 1 udp 1 10.0.0.1 9 typ host\r\n"
         );
     }
 }

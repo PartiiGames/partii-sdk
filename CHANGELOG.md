@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (not published yet)
+
+Every SDK crate moves to 0.3.0, `partii-account` included (its changes are in 0.2.2, below). A minor bump because the `partii-net` `Action` enum has a new variant, `PostLeave`: a driver that matches on it needs one more arm. Games that use `Engine` or `WebEngine` need no change.
 
 - `partii-net` (web): **a page without WebRTC goes straight to the WebSocket relay.** No `RTCPeerConnection` (a browser or runtime with WebRTC switched off, such as Partii Runtime while its host candidates carry the LAN address), or a constructor that throws: the engine is relay only from that moment, with no retry loop and no wait on an ICE timeout (play was already on the relay, which opens the moment both peers are in the room). It logs once to the console why.
   - **Peers stop offering.** An engine without WebRTC tells each peer (`signal` data `{"pc": "none"}`, which older engines ignore), so theirs drop their WebRTC paths to it instead of offering every few seconds; their links to everyone else are unchanged.
   - For drivers: `Core::webrtc_unavailable(now)` (the web driver calls it when the constructor throws), `Core::webrtc_off()`. `Config::no_webrtc` engines tell their peers too.
-- `partii-net`: **no raw private address in signalling.** Every ICE candidate and session description goes through `partii_net::cand` on its way out of the engine and on its way in: a candidate on a private, CGNAT, link-local, loopback or ULA address is dropped; mDNS names, srflx, prflx and relay are kept; a private `raddr` (srflx and relay carry the host address there once a page has camera or mic permission) becomes `0.0.0.0` with `rport 0`; private addresses in SDP `c=`, `o=` and `a=rtcp:` lines become `0.0.0.0`; a candidate that does not parse is dropped. Two players on one LAN then connect over srflx, TURN or the WebSocket relay instead of host to host. The rules are a table (`crates/partii-net/tests/ice-candidates.json`) that partii's edge signalling passes too.
+- `partii-net`: **a player's LAN address goes only to players on the same network.** Every ICE candidate and session description goes through `partii_net::cand` on its way out of the engine and on its way in.
+  - Two players on one network still connect directly. The engine sends host candidates on a home LAN's address (10/8, 172.16/12, 192.168/16, fc00::/7) to Partii, and Partii delivers them only to a player who connects from the same public address. Everyone else in the room never gets them.
+  - Any other private address (CGNAT, link-local, loopback) isn't sent at all. mDNS names, srflx, prflx and relay candidates are kept; a private `raddr` becomes `0.0.0.0` with `rport 0`; private addresses in SDP `c=`, `o=` and `a=rtcp:` lines become `0.0.0.0`; a candidate that does not parse is dropped.
+  - The rules are a table (`crates/partii-net/tests/ice-candidates.json`) that Partii's signalling passes too.
 
 - `partii-net`: **the first connect is about 400 ms faster: the edge mints the session id.** A conn the engine picked itself was a brand-new Durable Object name, which Cloudflare checks worldwide before the session can start (about 650 ms before the socket opened, measured 2026-12-05). With `Config::conn` empty (now the default everywhere, `bevy_partii` included) the first connect goes without one, the edge mints the id, and the engine keeps the one its welcome names for every resume, reconnect and `POST /v1/leave`. A socket that drops before its welcome connects again with no conn. Backoff, jitter and the 1013 handling are unchanged. A conn of your own still works exactly as before.
   - `Core::conn()`, web `Engine::conn()` and `WebEngine.conn()` give the session id (the config's or the minted one; empty until the first welcome), so a fresh engine can resume the seat. `new_conn_id()` stays, no longer needed.
@@ -26,6 +31,11 @@
   - A socket that resumes while the edge still holds the room this engine left leaves it again instead of taking it back.
   - Native: **pings and requests no longer queue behind relay bytes.** The session socket keeps text frames (pings, requests, the leave) in their own queue, written before the next relay frame. A host flooding the relay faster than its link used to hold its pings seconds behind the flood, miss the edge's pong, and drop the socket as silent every few seconds.
   - For drivers: `Action::PostLeave { url, body }` (report with `Core::on_leave_posted(ok)`), `Core::leaving()`, `Core::leave_landed()`; the hello says `caps` `"leave_ack"`. Wire: partii's PROTOCOL.md "Leaving".
+
+- `partii-net`: **less relay traffic.** A flush's datagrams on the WebSocket relay go out per link in as few frames as fit (reliable and unreliable apart, each frame within the edge's 64 KB). When several members get the same unreliable frame, it goes up once (`RELAY_MULTI`) and the edge hands each their copy, as they got it before; only on an edge that says it takes them. Reliable messages, acks and pings never do.
+- `partii-net`: **a socket stuck connecting is given up after 5 s** and tried again; it used to wait forever. A create or join held for the socket has exactly one outcome.
+- `partii-net` (web): `WebEngine.close()` stops an engine without leaving the room, so a fresh engine can resume the seat. `free()` does the same; it used to leave the socket open.
+- `partii-client`: operations regenerated from Partii's API.
 
 ## partii-account 0.2.2 (2026-12-23)
 
