@@ -2082,7 +2082,14 @@ mod tests {
     #[test]
     fn the_next_player_never_sees_the_last_ones_save() {
         let cloud = Cloud::default();
-        let (edge, _) = fake(partii(cloud.clone(), false));
+        let up = partii(cloud.clone(), false);
+        // Ada's "extra" can't be read just then: still not the guest's.
+        let (edge, _) = fake(move |call, token, body| {
+            if token == "pt_ada" && call.starts_with("GET") && call.ends_with("/extra") {
+                return no(500, "internal");
+            }
+            up(call, token, body)
+        });
         let (a, dir) = account("changed", edge, None);
         until("ready", || a.ready());
         for slot in ["progress", "extra"] {
