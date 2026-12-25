@@ -6307,4 +6307,39 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+
+    /// The same for a guest who joins on the buy sheet.
+    #[test]
+    fn an_offline_start_after_the_buy_sheet_plays_as_the_account() {
+        for next in ["ada", "bob"] {
+            let w = Shared::default();
+            let (edge, _) = world(&w);
+            let dir = new_dir("gf-sheet");
+            let a = play(&dir, &edge, None, None);
+            w.lock().unwrap().join("guest1", "ada", gone());
+            w.lock().unwrap().buy = Some(
+                json!({ "ok": true, "status": "bought", "count": 1, "moved_to": { "id": "p_ada" } }),
+            );
+            let pid = a.buy("hat");
+            until("bought", || {
+                a.take_buy().is_some_and(|b| b.purchase_id == pid)
+            });
+            until("signed in", || a.player_id().as_deref() == Some("p_ada"));
+            a.write_save("progress", r#"{"level":1}"#);
+            until("saved", || a.pending_writes() == 0);
+            drop(a);
+            let a = launch_with(&dir, OFFLINE, None);
+            assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":1}"#));
+            a.write_save("progress", r#"{"level":2}"#);
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            assert_eq!((a.files_of("p_ada"), a.files_of("p_guest1")), (1, 0));
+            drop(a);
+            w.lock().unwrap().device = Some(next.into());
+            drop(play(&dir, &edge, None, None));
+            let level = if next == "ada" { 2 } else { 1 };
+            assert_eq!(cloud_of(&w, "p_ada/progress"), Some(json!({"level":level})));
+            assert_eq!(keys_of(&w, "bob"), Vec::<String>::new());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
