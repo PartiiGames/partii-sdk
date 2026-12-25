@@ -3393,8 +3393,12 @@ mod tests {
         assert_eq!(count(&seen, "POST /v1/games/g/achievements/"), 1);
         refused.lock().unwrap().clear();
         until("sent", || cloud.lock().unwrap().len() == 3);
-        until("said", || a.error().is_none());
-        assert_eq!(a.take_unlocked(), ["first", "second", "third"]);
+        let mut got = Vec::new();
+        until("said", || {
+            got.extend(a.take_unlocked());
+            got.len() == 3 && a.error().is_none()
+        });
+        assert_eq!(got, ["first", "second", "third"]);
         a.files_done();
         assert!(!dir.join("partii-achievements-g.json").exists());
         let _ = std::fs::remove_dir_all(dir);
