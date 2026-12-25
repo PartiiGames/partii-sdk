@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_partii"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -1564,7 +1564,7 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "partii-account"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.3.4",
  "log",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "partii-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",

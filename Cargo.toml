@@ -34,8 +34,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 partii-protocol = { version = "0.3.0", path = "crates/partii-protocol" }
 partii-netcode = { version = "0.3.0", path = "crates/partii-netcode" }
-partii-client = { version = "0.3.0", path = "crates/partii-client" }
+partii-client = { version = "0.3.1", path = "crates/partii-client" }
 partii-net = { version = "0.3.0", path = "crates/partii-net", default-features = false }
-partii-account = { version = "0.3.0", path = "crates/partii-account" }
+partii-account = { version = "0.4.0", path = "crates/partii-account" }
 partii-content = { version = "0.3.0", path = "crates/partii-content" }
 partii-server = { version = "0.3.0", path = "crates/partii-server" }

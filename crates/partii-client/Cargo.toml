@@ -1,7 +1,7 @@
 [package]
 name = "partii-client"
 description = "Client for partii's public API: every operation as one table (generated from the public OpenAPI spec) plus a small blocking HTTP runner."
-version.workspace = true
+version = "0.3.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
