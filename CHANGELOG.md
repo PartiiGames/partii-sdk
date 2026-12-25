@@ -14,7 +14,7 @@
    ```
 
    What isn't sent by then is on the device and goes out the next time the game runs. Don't show "Saved" only because the loop ended: `pending_writes() == 0` means saved, else say what `error` says.
-2. **Writing a slot without reading it first.** Call `read_save` at the start, also without a connection. A save written without having read what was there no longer goes over it: your `merge` combines both, and without a merge the one that was there stays, `take_save_error` says "conflict", and `take_save_conflict` has yours. Until now a new game begun offline could replace the player's progress.
+2. **Writing a slot without reading it first.** Call `read_save` at the start, also without a connection. A save written without having read what was there no longer goes over it: your `merge` combines both, and without a merge the one that was there stays, `take_save_error` says "conflict", and `take_save_conflict` has yours. Until now a new game begun offline could replace the player's progress. This goes for a slot the game only ever writes too, like its settings: name it in `AccountConfig::slots` and call `read_save` on it once at the start, or its saves stop being stored (`take_save_error` and one line in the log say so).
 3. **`merge_objects` for numbers that only go up.** For a save that had to wait, Partii's keys win now (this device's did). Then an old save can't undo newer progress, but a higher level reached offline doesn't win either: write your own merge that keeps the higher one.
 
 It compiles as it is. `partii-account`, `bevy_partii` and `partii` are 0.4.0, `partii-client` is 0.3.1; the other crates stay as they are.

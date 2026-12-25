@@ -93,7 +93,7 @@ pub struct AccountConfig {
     /// Where the device id and entitlement cache live (the game's save folder).
     pub data_dir: PathBuf,
     pub display_name: String,
-    /// Save slots fetched at sign-in (others are fetched on first read).
+    /// The save slots the game uses: fetched at sign-in, for `read_save`. Name them all.
     pub slots: Vec<String>,
     /// Combines this device's copy of a save with another device's newer one. Set one, even
     /// `merge_objects`: without it, a save made while another device saved writes over that
@@ -1385,6 +1385,22 @@ impl Account {
     /// meanwhile, `AccountConfig::merge` combines both. Without one this write goes over theirs if
     /// it was made from what the game read; if it had to wait, or the game never read the slot,
     /// theirs stays and `take_save_conflict` has this one.
+    ///
+    /// So read a slot once at the start, also one the game only ever writes, like its settings.
+    /// Else its saves stop being stored as soon as there is one from an earlier start
+    /// (`take_save_error` and the log say so):
+    ///
+    /// ```no_run
+    /// # use partii_account::{Account, AccountConfig};
+    /// let acct = Account::start(AccountConfig {
+    ///     slots: vec!["settings".into()],
+    ///     ..AccountConfig::default()
+    /// });
+    /// // Once, as soon as `acct.ready()`, or when the player starts without a connection:
+    /// let _ = acct.read_save("settings");
+    /// // From then on, whenever they change:
+    /// acct.write_save("settings", r#"{"volume":7}"#);
+    /// ```
     pub fn write_save(&self, slot: &str, contents: &str) -> bool {
         if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(contents) {
             let problem = ("bad_json".to_string(), e.to_string());
@@ -3803,8 +3819,23 @@ mod tests {
         }
     }
 
+    /// What went to the log.
+    static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    struct Warned;
+    impl log::Log for Warned {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            WARNED.lock().unwrap().push(r.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
     #[test]
     fn a_new_game_begun_online_without_reading_replaces_nothing() {
+        let _ = log::set_logger(&Warned);
+        log::set_max_level(log::LevelFilter::Warn);
         for merge in MERGES {
             let dir = new_dir("begun-online");
             let cloud = Cloud::default();
@@ -3815,6 +3846,23 @@ mod tests {
             until("answered", || a.pending_writes() == 0);
             let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
             assert_eq!(there, json!({"level":50}));
+            // Its maker sees why at the first try.
+            let said = a.take_save_error();
+            assert_eq!(said.is_some(), merge.is_none());
+            if let Some(e) = said {
+                assert_eq!(e.code, "conflict");
+                assert!(e.message.contains(r#"read_save("progress")"#), "{e:?}");
+                assert!(WARNED
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.contains(&e.message)));
+                // Each time to the game, once to the log.
+                a.write_save("progress", r#"{"level":1}"#);
+                assert_eq!(refusal_of(&a).message, e.message);
+                let warned = WARNED.lock().unwrap();
+                assert_eq!(warned.iter().filter(|m| m.contains(&e.message)).count(), 1);
+            }
             // Once it has read it, its own saves count.
             assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":50}"#));
             a.write_save("progress", r#"{"level":2}"#);
@@ -4188,6 +4236,8 @@ mod tests {
         };
         for player in ["p_sam", "p_ada"] {
             let a = launch(&dir, OFFLINE, Some(token_for(player)));
+            // Its first try is over: nothing of it writes the file again later.
+            until("offline", || a.error().is_some());
             a.write_save("progress", r#"{"level":1}"#);
         }
         assert_eq!(files().len(), 2);
@@ -4263,6 +4313,100 @@ mod tests {
             g.read_save("progress").as_deref(),
             Some(r#"{"who":"guest"}"#)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    /// Not a test of its own: the other process of `another_process_waits_for_the_lock`.
+    #[test]
+    fn holds_the_lock_for_another_test() {
+        let Ok(dir) = std::env::var("PARTII_TEST_LOCK") else {
+            return;
+        };
+        let _one = files_of(Path::new(&dir)).locked().expect("the lock");
+        std::fs::write(Path::new(&dir).join("held"), "").unwrap();
+        settle(60_000);
+    }
+
+    #[test]
+    fn another_process_waits_for_the_lock() {
+        let dir = new_dir("lock");
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::holds_the_lock_for_another_test"])
+            .env("PARTII_TEST_LOCK", &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        until("held", || dir.join("held").exists());
+        let store = files_of(&dir);
+        // It's kept out for as long as it waits, and no longer.
+        let start = Instant::now();
+        assert!(store.locked().is_none(), "two at once");
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        // A process that's killed leaves no lock behind.
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(store.locked().is_some(), "still locked");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_is_whole_while_its_replaced() {
+        let dir = new_dir("whole");
+        let file = dir.join("x.wait");
+        let text = |n: usize| format!("{n}\n").repeat(20_000);
+        saves::write_whole(&file, &text(0)).unwrap();
+        let (f, over) = (file.clone(), Arc::new(Mutex::new(false)));
+        let done = over.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0;
+            while !*done.lock().unwrap() {
+                let t = std::fs::read_to_string(&f).expect("there at all times");
+                let first = t.lines().next().unwrap().to_string();
+                assert_eq!(t.lines().count(), 20_000);
+                assert!(t.lines().all(|l| l == first), "two saves in one file");
+                reads += 1;
+            }
+            reads
+        });
+        let wrote: Vec<_> = (1..200)
+            .map(|n| saves::write_whole(&file, &text(n)))
+            .collect();
+        *over.lock().unwrap() = true;
+        assert!(reader.join().unwrap() > 0);
+        assert!(wrote.iter().all(Result::is_ok), "{wrote:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text(199));
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "nothing left over"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Windows: another program (a virus scanner, a backup) has the file open for itself alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_by_another_program_is_said_and_written_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = new_dir("held");
+        let (edge, down) = may_fail(Cloud::default(), false);
+        *down.lock().unwrap() = true;
+        let a = play(&dir, &edge, None, None);
+        a.write_save("progress", r#"{"level":1}"#);
+        refusal_of(&a);
+        a.files_done();
+        let mut o = std::fs::OpenOptions::new();
+        let file = waiting_files(&dir).pop().unwrap();
+        let held = o.read(true).share_mode(0).open(file).unwrap();
+        a.write_save("progress", r#"{"level":2}"#);
+        until("said", || {
+            a.take_save_error().is_some_and(|e| e.code == "not_kept")
+        });
+        drop(held);
+        until("written", || {
+            kept_on_disk(&dir)
+                .iter()
+                .any(|k| k.data == r#"{"level":2}"#)
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 }

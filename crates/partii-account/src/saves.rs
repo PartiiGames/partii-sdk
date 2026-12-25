@@ -46,6 +46,9 @@ pub(crate) struct KeptSave {
     /// What was sent without an answer (`print_of`): Partii may have stored it after all.
     #[serde(default)]
     pub sent: Vec<u64>,
+    /// The game wrote it without having read the slot (`unread_words`).
+    #[serde(default)]
+    pub unread: bool,
     /// One write of the game: a newer one has another number.
     #[serde(default)]
     pub id: u64,
@@ -267,6 +270,7 @@ impl State {
             again: false,
             conflict: false,
             sent: Vec::new(),
+            unread: !self.given.contains_key(slot),
             id: new_id(),
             knows: Vec::new(),
             unseen: None,
@@ -283,8 +287,8 @@ impl State {
                 // An older one waits that the game never saw: it stays, as the platform's would.
                 new.conflict = true;
                 self.lost(new);
-                let why = "an older save of this device waits, and the game hasn't read it";
-                crate::say(self, slot, Some(("conflict".into(), why.into())));
+                let why = unread_words(slot, "an older one that waits on this device");
+                crate::say(self, slot, Some(("conflict".into(), why)));
                 return;
             }
             let old = self.kept.remove(i);
@@ -296,6 +300,7 @@ impl State {
             if old.fresh {
                 // Made from it, so from the same revision.
                 new.base = old.base;
+                new.unread = old.unread;
                 new.sent = old.sent;
                 new.knows = old.knows;
                 new.knows.push(old.id);
@@ -497,6 +502,18 @@ fn settle(merge: Option<Merge>, st: &Mutex<State>, player: &str, slot: &str) {
 
 // ---- to the platform
 
+/// A save that wasn't stored because the game never read the slot, for its maker: in
+/// `take_save_error`, and in the log once per run and slot.
+fn unread_words(slot: &str, there: &str) -> String {
+    let why = format!(
+        "the save \"{slot}\" wasn't stored: the game wrote it without reading the slot first, so \
+         {there} stayed. Call read_save(\"{slot}\") once at the start, when the account is ready, \
+         and name the slot in AccountConfig::slots"
+    );
+    crate::log_once(&format!("partii: {why}"));
+    why
+}
+
 /// How sending a write went.
 enum Put {
     /// `changed`: with something of another device in it that the game hasn't seen.
@@ -577,6 +594,9 @@ fn put_save(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, k: &KeptSave) ->
                 if let Some(both) = merged(merge, &k.slot, &text, &their_text, blind) {
                     (text, changed) = (both, true);
                 }
+            }
+            None if k.unread => {
+                return Put::Conflict(unread_words(&k.slot, "the one Partii has"));
             }
             None if blind => {
                 return Put::Conflict("another device saved meanwhile, and its save stayed".into())
@@ -838,7 +858,7 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// `replace`, and if that can't be done, the older file goes: it must never pass for the newer one.
-fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     let done = replace(path, text);
     if done.is_err() {
         remove(path);
@@ -892,7 +912,7 @@ impl Store {
 
     /// One process of the game at a time, for as long as the answer lives. A folder that can't be
     /// locked is used without: better than no saves.
-    fn locked(&self) -> Option<std::fs::File> {
+    pub(crate) fn locked(&self) -> Option<std::fs::File> {
         let mut o = std::fs::OpenOptions::new();
         let f = private(o.write(true).create(true).truncate(false))
             .open(self.dir.join("lock"))
