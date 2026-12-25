@@ -10,8 +10,9 @@
 //!   signed in as this player, for any operation in API.md.
 //! * **Entitlements**: which SKUs the player owns. The last answer is cached
 //!   for a week, so a paid game stays unlocked offline.
-//! * **Cloud saves**: named JSON slots. Reads come from a local mirror;
-//!   writes queue. When another device wrote first, the game's merge
+//! * **Cloud saves**: named JSON slots. Reads come from the last copy on this
+//!   device, also without a connection; writes queue. Read a slot before you
+//!   write it: a save that never saw what was there doesn't go over it. When another device wrote first, the game's merge
 //!   function combines both copies and the write is retried. A write that
 //!   wasn't stored says so: `take_save_error`. One that couldn't be sent (no
 //!   connection, Partii down or busy) waits on this device and is sent again by
@@ -56,10 +57,11 @@
 mod analytics;
 pub mod buy;
 mod crash_addrs;
+mod saves;
 pub use analytics::{install_panic_hook, this_platform, MAX_QUEUED};
 pub use buy::{BuyOutcome, BuyStatus};
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -68,9 +70,12 @@ use std::time::{Duration, Instant};
 use partii_client::Client;
 use serde_json::{json, Value};
 
+use saves::{send_kept, send_new, KeptSave, Round, Store};
+
 /// Combine this device's copy of a slot with the platform's newer copy:
 /// `(slot, mine, theirs) -> merged`. `None` keeps this device's copy. (With no merge function at
-/// all, a save that had to wait doesn't replace a newer one: `take_save_conflict`.)
+/// all, a save that had to wait, or was written without reading what was there, doesn't replace
+/// the other one: `take_save_conflict`.)
 pub type Merge = fn(&str, &str, &str) -> Option<String>;
 
 #[derive(Clone)]
@@ -151,16 +156,35 @@ struct State {
     /// The outcome of `submit_receipt`: Err((code, message)).
     receipt: Option<Result<(), (String, String)>>,
     error: Option<String>,
-    /// Writes queued and not yet answered by the platform.
-    pending: usize,
     /// Writes that weren't stored, for `take_save_error` (the newest per slot).
     save_errors: Vec<SaveError>,
-    /// Writes Partii doesn't have yet, every player's, as they are on disk (`keep_save`).
+    /// Writes Partii doesn't have yet, every player's (`saves.rs`).
     kept: Vec<KeptSave>,
-    kept_path: PathBuf,
-    /// The revisions this device saw last, for saves made before the next fetch.
-    revs: Revs,
-    revs_path: PathBuf,
+    /// slot → the revision whose content the game was given, or wrote itself. Only that can be what
+    /// the game's next write was made from.
+    given: HashMap<String, i64>,
+    /// slot → what `take_save_conflict` gave. Written again, it's the player's choice.
+    taken: HashMap<String, String>,
+    /// The first sign-in didn't work yet: what's written waits.
+    offline: bool,
+    /// Someone else signed in, and the game can't know yet: what it writes is still this player's.
+    moving: Option<String>,
+    /// Files to bring up to date, and the thread that does it.
+    dirty: HashSet<saves::Key>,
+    disk: Option<Sender<()>>,
+    /// `forget_player`: nothing more goes on the disk until someone signs in.
+    forgotten: bool,
+    /// Files that couldn't be read: whose (a hash), and the slot.
+    damaged: Vec<(u64, String)>,
+    /// Files that couldn't be written: why, and whether the game was told.
+    not_kept: HashMap<saves::Key, (String, bool)>,
+    /// Achievements partii doesn't have yet, everyone's. The file follows (`Store::put_queue`).
+    unlocks: Vec<QueuedAchievement>,
+    /// Every one this process ever had in `unlocks`: others in the file are another process's.
+    unlocks_known: HashSet<(String, u64)>,
+    unlocks_dirty: bool,
+    /// The disk's thread is writing.
+    writing: bool,
     /// Why this player's queued achievements were refused, while they wait.
     unlocks_refused: Option<String>,
     /// No answer to this player's achievements this many times in a row: not before `unlocks_next`.
@@ -168,12 +192,6 @@ struct State {
     unlocks_next: Option<Instant>,
     /// Achievements that can never be stored, for `take_achievement_error`.
     achievement_errors: Vec<AchievementError>,
-    /// Goes up each time a player's saves were fetched whole (at launch, after a sign-in).
-    /// A write the game made in an earlier view never saw them, so it goes out as a conflict
-    /// to merge, not over them.
-    view: u64,
-    /// The first view of the player who plays now: an earlier write is another player's.
-    view_from: u64,
     /// Whose an achievement earned now is (`QueuedAchievement::player`), signed in or not yet.
     earner: Option<String>,
     /// Achievement ids unlocked (as partii has them, plus this session's).
@@ -198,125 +216,11 @@ impl State {
         Some(providers.iter().all(|p| p == "device"))
     }
 
-    /// The writes that wait for the player who plays now.
-    fn kept_now(&self) -> impl Iterator<Item = &KeptSave> {
-        self.mine().filter(|k| !k.conflict && !k.why.is_empty())
-    }
-
-    /// Everything kept of the player who plays now.
-    fn mine(&self) -> impl Iterator<Item = &KeptSave> {
-        let me = self.earner.as_deref();
-        self.kept.iter().filter(move |k| Some(&*k.player) == me)
-    }
-
-    /// This player's write of the slot that Partii doesn't have yet.
-    fn unsent(&mut self, slot: &str) -> Option<&mut KeptSave> {
-        let me = self.earner.clone()?;
-        self.kept
-            .iter_mut()
-            .find(|k| !k.conflict && k.slot == slot && k.player == me)
-    }
-
-    /// The slot as the platform has it now.
-    fn saw(&mut self, slot: &str, rev: i64, text: String) {
-        self.saves.insert(slot.to_string(), (rev, text));
-        let Some(me) = self.earner.clone().filter(|p| p != DEVICE) else {
-            return;
-        };
-        let revs = self.revs.players.entry(me).or_default();
-        if revs.insert(slot.to_string(), rev) != Some(rev) {
-            write_whole(&self.revs_path, &self.revs);
+    fn queue_changed(&mut self) {
+        self.unlocks_dirty = true;
+        if let Some(disk) = &self.disk {
+            let _ = disk.send(());
         }
-    }
-
-    fn write_kept(&self) {
-        if self.kept.is_empty() {
-            let _ = std::fs::remove_file(&self.kept_path);
-        } else {
-            write_whole(&self.kept_path, &self.kept);
-        }
-    }
-}
-
-/// Which revision of each slot this device saw last (`partii-save-revs-<game>.json`).
-#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
-#[serde(default)]
-struct Revs {
-    /// This device's guest as the platform last named them, so what waits for them is found
-    /// offline too.
-    guest: Option<String>,
-    /// player → slot → rev
-    players: HashMap<String, HashMap<String, i64>>,
-}
-
-impl Revs {
-    fn of(&self, player: &str, slot: &str) -> i64 {
-        let rev = self.players.get(player).and_then(|s| s.get(slot));
-        rev.copied().unwrap_or(0)
-    }
-
-    /// Who plays when nobody is signed in: `DEVICE` until the platform answered once.
-    fn guest(&self) -> String {
-        self.guest.clone().unwrap_or_else(|| DEVICE.into())
-    }
-}
-
-/// A write Partii doesn't have, on disk until it does.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-struct KeptSave {
-    slot: String,
-    data: Value,
-    /// The platform's revision this was made from (0: none, or not known). Partii only takes it
-    /// while that's still the newest.
-    base: i64,
-    /// Whose it is, as `QueuedAchievement::player`. Never sent as anyone else.
-    player: String,
-    /// Why it waits, in words. Empty: being sent for the first time.
-    why: String,
-    /// No answer, or Partii was down or busy: it's sent again by itself. Else it waits for a sign-in.
-    #[serde(default)]
-    again: bool,
-    /// Another device's newer save stayed; this one is for `take_save_conflict`, never sent.
-    #[serde(default)]
-    conflict: bool,
-    /// What was sent without an answer (`print_of`): Partii may have stored it after all.
-    #[serde(default)]
-    sent: Vec<u64>,
-    /// Kept since this start: the game's next write of the slot knows of it.
-    #[serde(skip)]
-    fresh: bool,
-    /// Refused or unanswered this many times in a row, and not to be sent before `next`.
-    #[serde(skip)]
-    tries: u32,
-    #[serde(skip)]
-    next: Option<Instant>,
-}
-
-impl KeptSave {
-    fn new(slot: &str, data: Value, base: i64, player: String, why: String) -> KeptSave {
-        KeptSave {
-            slot: slot.to_string(),
-            data,
-            base,
-            player,
-            why,
-            again: false,
-            conflict: false,
-            sent: Vec::new(),
-            fresh: true,
-            tries: 0,
-            next: None,
-        }
-    }
-
-    fn due(&self) -> bool {
-        self.next.is_none_or(|t| t <= Instant::now())
-    }
-
-    /// Not now: wait longer than the last time.
-    fn put_off(&mut self, asked: Option<Duration>) {
-        self.tries += 1;
-        self.next = Some(Instant::now() + pause(self.tries, 120, asked));
     }
 }
 
@@ -325,7 +229,8 @@ impl KeptSave {
 pub struct SaveError {
     pub slot: String,
     /// The platform's error code ("unauthorized", "banned", "account_needed", …), or "network",
-    /// "conflict" (another device saved too, and its save stayed: see `take_save_conflict`),
+    /// "conflict" (another device's save stayed: see `take_save_conflict`), "too_slow", "not_kept",
+    /// "damaged",
     /// "bad_json", or "player_changed" (someone else signed in before it was sent, and one
     /// player's progress never goes to another).
     pub code: String,
@@ -366,14 +271,8 @@ pub enum PlayerChange {
 }
 
 enum Job {
-    Write {
-        slot: String,
-        contents: String,
-        /// `State::view` when the game wrote it.
-        view: u64,
-        /// Who played then (`State::earner`).
-        player: Option<String>,
-    },
+    /// The game wrote this slot; the content is in `State::kept`.
+    Write(String),
     Refresh,
     Checkout,
     Login(Value),
@@ -399,7 +298,7 @@ enum Job {
 }
 
 /// An achievement unlock or progress waiting to reach partii.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 struct QueuedAchievement {
     id: String,
     progress: Option<u64>,
@@ -408,6 +307,12 @@ struct QueuedAchievement {
     /// None (queued by an older version): whoever signs in next.
     #[serde(default)]
     player: Option<String>,
+}
+
+impl QueuedAchievement {
+    fn key(&self) -> (String, u64) {
+        (self.id.clone(), self.at)
+    }
 }
 
 const DEVICE: &str = "device";
@@ -454,10 +359,14 @@ fn why_ended(token: &str, answer: &Value) -> PlayerChange {
 pub struct Account {
     st: Arc<Mutex<State>>,
     jobs: Sender<Job>,
-    achievements_path: PathBuf,
+    files: Store,
+    /// The entitlements (`Cached`).
+    cache_file: PathBuf,
     edge: String,
     key: Option<String>,
     game: String,
+    /// The game has a merge function.
+    merge: bool,
     analytics: analytics::Analytics,
     session: String,
 }
@@ -582,9 +491,28 @@ const NO_ANSWER: u16 = 0;
 /// Longest wait for one answer. Enough for the largest save (2 MB) on a slow connection.
 const CALL_LIMIT: Duration = Duration::from_secs(60);
 
+/// Tests don't wait a minute.
+fn call_limit() -> Duration {
+    if cfg!(test) {
+        Duration::from_secs(3)
+    } else {
+        CALL_LIMIT
+    }
+}
+
+/// A warning once per run, not each time.
+fn log_once(message: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+    if said.len() < 100 && !said.iter().any(|m| m == message) {
+        log::warn!("{message}");
+        said.push(message.to_string());
+    }
+}
+
 /// A JSON call with its HTTP status. A credential this client doesn't have is a 401 too.
 fn call(c: &Client, id: &str, args: &[(&str, &str)], body: Option<Value>) -> Reply {
-    match c.call_within(id, args, body.as_ref(), CALL_LIMIT) {
+    match c.call_within(id, args, body.as_ref(), call_limit()) {
         // Not Partii's answer. (413: something on the way won't ever let this much through.)
         Ok(a) if !a.body.is_object() => Reply {
             wait: a.retry_after,
@@ -646,150 +574,28 @@ fn waiting_words(status: u16, message: &str) -> String {
 
 const TRYING_AGAIN: &str = "Not saved yet, trying again";
 
-/// A short print of some JSON, the same after the platform stored it: the order of keys and how a
-/// number is written (2.0, 2) don't count.
-fn print_of(v: &Value) -> u64 {
-    fn add(h: &mut u64, bytes: &[u8]) {
-        for b in bytes {
-            *h = (*h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
-        }
-        // A mark that is in no UTF-8 text, so "a","b" isn't "ab".
-        *h = (*h ^ 0xff).wrapping_mul(0x100_0000_01b3);
-    }
-    fn walk(h: &mut u64, v: &Value) {
-        match v {
-            Value::Number(n) => {
-                let n = n.as_f64().unwrap_or(0.0) + 0.0;
-                add(h, format!("{n:.12e}").as_bytes());
-            }
-            Value::String(s) => {
-                add(h, b"\"");
-                add(h, s.as_bytes());
-            }
-            Value::Array(a) => {
-                add(h, b"[");
-                a.iter().for_each(|v| walk(h, v));
-                add(h, b"]");
-            }
-            Value::Object(o) => {
-                add(h, b"{");
-                let mut keys: Vec<_> = o.iter().collect();
-                keys.sort_by_key(|(k, _)| *k);
-                for (k, v) in keys {
-                    add(h, k.as_bytes());
-                    walk(h, v);
-                }
-                add(h, b"}");
-            }
-            other => add(h, other.to_string().as_bytes()),
-        }
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    walk(&mut h, v);
-    h
-}
-
-/// Keep a write, in the place of this player's older one of the slot. One from an earlier start,
-/// which the game hasn't seen, is merged into it first.
-fn keep_save(s: &mut State, merge: Option<Merge>, mut new: KeptSave) {
-    let same = |k: &KeptSave| !k.conflict && k.player == new.player && k.slot == new.slot;
-    if let Some(i) = s.kept.iter().position(same) {
-        let old = s.kept.remove(i);
-        if !old.fresh {
-            if let Some(both) = merge
-                .and_then(|m| m(&new.slot, &new.data.to_string(), &old.data.to_string()))
-                .and_then(|m| serde_json::from_str(&m).ok())
-            {
-                new.data = both;
-            }
-        }
-        // It takes over the older one's wait, and its revision: `read_save` shows the one that
-        // waits, so that's what this was made from.
-        new.base = old.base;
-        new.sent = old.sent;
-        new.again = old.again;
-        new.tries = old.tries;
-        new.next = old.next;
-        if new.why.is_empty() {
-            new.why = old.why;
-        }
-    }
-    s.kept.push(new);
-    s.write_kept();
-}
-
-/// Keep what the game writes while nobody is signed in yet (`launch`: the revisions this device
-/// knew when the game started). Else, and what isn't a write: the job back.
-fn keep_job(
-    st: &Mutex<State>,
-    merge: Option<Merge>,
-    launch: &Revs,
-    job: Job,
-    why: &str,
-    again: bool,
-) -> Option<Job> {
-    let Job::Write {
-        slot,
-        contents,
-        player: Some(player),
-        ..
-    } = &job
-    else {
-        return Some(job);
-    };
-    let Ok(data) = serde_json::from_str(contents) else {
-        return Some(job);
-    };
-    let mut s = lock(st);
-    let base = launch.of(player, slot);
-    let mut new = KeptSave::new(slot, data, base, player.clone(), why.to_string());
-    new.again = again;
-    keep_save(&mut s, merge, new);
-    s.pending = s.pending.saturating_sub(1);
-    None
-}
-
-fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
-}
-
-fn read_kept(path: &Path) -> Vec<KeptSave> {
-    let mut kept: Vec<KeptSave> = read_json(path);
-    for k in &mut kept {
-        // The game was closed while this one was being sent.
-        if k.why.is_empty() {
-            k.why = TRYING_AGAIN.into();
-            k.again = true;
-            k.sent.push(print_of(&k.data));
-        }
-    }
-    kept
-}
-
-/// Whole or not at all: a game that's closed meanwhile keeps the last file.
-fn write_whole(path: &Path, what: &impl serde::Serialize) {
-    let new = path.with_extension("new");
-    if std::fs::write(&new, serde_json::to_string(what).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(new, path);
-    }
-}
-
 /// Keep what a sign-in answer says about the player. Someone else than before: nothing of the
 /// last player's stays, unless they merged into this one (then the saves are this player's too).
-/// Only the worker calls it, together with changing its token. True: someone else, not merged.
+/// `ended`: the stored sign-in is over, so whoever this is isn't its player going on.
+/// Only the worker calls it, together with changing its token. True: someone else, not merged;
+/// then `State::moving` is set until their saves are here.
 fn signed_in(
     st: &Mutex<State>,
     v: &Value,
     merged: bool,
-    queue: &Path,
+    ended: bool,
+    store: &Store,
     merge: Option<Merge>,
 ) -> bool {
-    let mut s = lock(st);
     let new = v["player"]["id"].as_str();
-    let changed = new.is_some() && s.player_id.is_some() && s.player_id.as_deref() != new;
+    let seen = match new {
+        Some(id) if lock(st).me() != id => store.seen(id),
+        _ => HashMap::new(),
+    };
+    let mut s = lock(st);
+    let before = s.me().to_string();
+    let changed = new.is_some_and(|id| id != before) && (s.player_id.is_some() || ended);
+    let along = !changed || merged;
     if changed {
         for (rev, text) in s.saves.values_mut() {
             // The revs were the last player's.
@@ -810,46 +616,28 @@ fn signed_in(
     if let Some(id) = new {
         // What the player until now earned goes along with them: a guest who got an id or merged.
         // Someone else's stays queued for when they are back.
-        let before = s.earner.replace(id.to_string());
-        let mut q = read_queue(queue);
-        for a in &mut q {
-            if a.player.is_none() || (!(changed && !merged) && a.player == before) {
+        let earner = s.earner.replace(id.to_string());
+        let mut moved = false;
+        for a in &mut s.unlocks {
+            let theirs = a.player.is_none() || (along && a.player == earner);
+            if theirs && a.player.as_deref() != Some(id) {
                 a.player = Some(id.to_string());
+                moved = true;
             }
         }
-        write_queue(queue, &q);
-        if before.as_deref() != Some(id) {
+        if moved {
+            s.queue_changed();
+        }
+        if before != id {
+            s.saves.extend(seen);
             s.unlocks_refused = None;
             s.unlocks_next = None;
             s.unlocks_tries = 0;
-            if !(changed && !merged) {
-                let (theirs, others) = std::mem::take(&mut s.kept)
-                    .into_iter()
-                    .partition(|k| Some(&k.player) == before.as_ref());
-                s.kept = others;
-                for mut k in Vec::<KeptSave>::from_iter(theirs) {
-                    k.player = id.to_string();
-                    // The rev was the last player's.
-                    k.base = 0;
-                    if k.conflict {
-                        s.kept.push(k);
-                        continue;
-                    }
-                    if let Some(old) = s.unsent(&k.slot) {
-                        // The account's own waits here too: neither has seen the other.
-                        (old.fresh, old.base) = (false, 0);
-                    }
-                    let fresh = k.fresh;
-                    let slot = k.slot.clone();
-                    keep_save(&mut s, merge, k);
-                    if let Some(k) = s.unsent(&slot) {
-                        k.fresh = fresh;
-                    }
-                }
-                s.write_kept();
-            }
+            s.hand_over(&before, along, merge.is_some());
+            s.moving = (!along).then_some(before);
         }
         s.player_id = Some(id.to_string());
+        s.say_damaged();
     }
     if let Some(p) = v["player"]["providers"].as_array() {
         s.providers = Some(
@@ -858,15 +646,13 @@ fn signed_in(
                 .collect(),
         );
     }
-    changed && !merged
+    !along
 }
 
-/// The player's saves are fetched: what the game writes from here on has seen them.
-fn new_view(s: &mut State, someone_else: bool) {
-    s.view += 1;
-    if someone_else {
-        s.view_from = s.view;
-    }
+/// A sign-in's token. An "ok" without one is no sign-in.
+fn token_of(v: &Value) -> Option<String> {
+    let token = v["player_token"].as_str().filter(|_| v["ok"] == true);
+    token.filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 /// The one-time ticket the partii launcher passes a game it starts (PARTII_LAUNCH_TICKET).
@@ -887,7 +673,37 @@ fn lock(st: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     st.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The end of the worker: nothing goes to the disk after it.
+struct Over(Arc<Mutex<State>>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        lock(&self.0).disk = None;
+    }
+}
+
+/// A game that quits right after a save: the files are done first, a matter of milliseconds.
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.files_done();
+    }
+}
+
 impl Account {
+    /// Wait until what's kept is on the disk, half a second at most.
+    fn files_done(&self) {
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            {
+                let s = lock(&self.st);
+                if s.disk.is_none() || !(s.writing || s.unlocks_dirty || !s.dirty.is_empty()) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub fn start(cfg: AccountConfig) -> Account {
         let st = Arc::new(Mutex::new(State::default()));
         let cache_path = cfg
@@ -896,26 +712,40 @@ impl Account {
         let achievements_path = cfg
             .data_dir
             .join(format!("partii-achievements-{}.json", slot_for(&cfg.game)));
-        let ach_path = achievements_path.clone();
-        let kept_path = cfg
-            .data_dir
-            .join(format!("partii-saves-{}.json", slot_for(&cfg.game)));
-        let revs_path = cfg
-            .data_dir
-            .join(format!("partii-save-revs-{}.json", slot_for(&cfg.game)));
+        let store = Store::new(
+            cfg.data_dir
+                .join(format!("partii-saves-{}", slot_for(&cfg.game))),
+            achievements_path,
+        );
+        let (kept, damaged) = store.load();
+        let me = match &cfg.player_token {
+            Some(token) => token_player(token),
+            None => Some(store.guest().unwrap_or_else(|| DEVICE.into())),
+        };
+        let (wake, woken) = channel::<()>();
         {
             let mut s = lock(&st);
-            s.kept = read_kept(&kept_path);
-            s.kept_path = kept_path;
-            s.revs = read_json(&revs_path);
-            s.revs_path = revs_path;
+            s.kept = kept;
+            s.damaged = damaged;
+            s.unlocks = store.queue(me.as_deref());
+            s.unlocks_known = s.unlocks.iter().map(QueuedAchievement::key).collect();
+            if let Some(me) = &me {
+                s.saves = store.seen(me);
+            }
+            s.earner = me;
+            s.disk = Some(wake);
+            s.say_damaged();
         }
         {
-            let mut s = lock(&st);
-            s.earner = match &cfg.player_token {
-                Some(token) => token_player(token),
-                None => Some(s.revs.guest()),
-            };
+            let (store, st, merge) = (store.clone(), st.clone(), cfg.merge);
+            std::thread::Builder::new()
+                .name("partii-saves".into())
+                .spawn(move || {
+                    let me = lock(&st).me().to_string();
+                    store.tidy(&me);
+                    saves::disk(store, merge, &st, woken);
+                })
+                .expect("partii-saves thread");
         }
         // Offline: last week's entitlements still unlock.
         if let Some(c) = std::fs::read_to_string(&cache_path)
@@ -945,10 +775,14 @@ impl Account {
             st.clone(),
         );
         let (tx, rx) = channel::<Job>();
+        let merge = cfg.merge.is_some();
         let shared = st.clone();
+        let (files, cache_file) = (store.clone(), cache_path.clone());
         std::thread::Builder::new()
             .name("partii-account".into())
             .spawn(move || {
+                // Once this thread is done, nothing changes any more: the disk's thread ends too.
+                let _over = Over(shared.clone());
                 let mut c = Client {
                     base: cfg.edge.clone(),
                     key: cfg.key.clone(),
@@ -956,12 +790,10 @@ impl Account {
                     ..Default::default()
                 };
                 // Sign in (retrying while offline), then the first fetch.
-                let launch = lock(&shared).revs.clone();
                 // What the game asked for meanwhile, for when somebody is signed in.
                 let mut later = VecDeque::new();
                 let mut tries = 0;
                 let mut refused = None;
-                let mut someone_else = false;
                 let mut ended = None;
                 loop {
                     let stored = c.player_token.is_some();
@@ -980,15 +812,14 @@ impl Account {
                     let problem = match status {
                         _ if v["ok"] == true => {
                             if !stored {
-                                c.player_token = v["player_token"].as_str().map(str::to_string);
+                                c.player_token = token_of(&v);
                             }
                             if c.player_token.is_some() {
-                                signed_in(&shared, &v, false, &ach_path, cfg.merge);
-                                if !stored {
-                                    let mut s = lock(&shared);
-                                    if s.revs.guest != s.player_id {
-                                        s.revs.guest = s.player_id.clone();
-                                        write_whole(&s.revs_path, &s.revs);
+                                let ended = ended.is_some();
+                                signed_in(&shared, &v, false, ended, &store, cfg.merge);
+                                if let (false, Some(id)) = (stored, v["player"]["id"].as_str()) {
+                                    if store.guest().as_deref() != Some(id) {
+                                        store.set_guest(id);
                                     }
                                 }
                                 break;
@@ -999,9 +830,6 @@ impl Account {
                         // wrote meanwhile was the other player's.
                         401 if stored => {
                             ended = c.player_token.take().map(|t| why_ended(&t, &v));
-                            someone_else = true;
-                            let mut s = lock(&shared);
-                            s.earner = Some(s.revs.guest());
                             continue;
                         }
                         // Refused, and asking again won't help. 401: the key is missing or revoked.
@@ -1012,20 +840,19 @@ impl Account {
                         }
                         _ => refusal(&v).1,
                     };
-                    lock(&shared).error = Some(problem);
+                    {
+                        let mut s = lock(&shared);
+                        s.error = Some(problem);
+                        s.offline = true;
+                        s.park(TRYING_AGAIN, true);
+                    }
                     tries += 1;
                     let until = Instant::now() + pause(tries, 30, asked);
-                    // What the game saves meanwhile is on disk, not only here.
                     while let Some(left) = until.checked_duration_since(Instant::now()) {
                         match rx.recv_timeout(left) {
-                            Ok(job) => later.extend(keep_job(
-                                &shared,
-                                cfg.merge,
-                                &launch,
-                                job,
-                                TRYING_AGAIN,
-                                true,
-                            )),
+                            // It's kept, and goes with the others.
+                            Ok(Job::Write(_)) => {}
+                            Ok(job) => later.push_back(job),
                             Err(RecvTimeoutError::Timeout) => break,
                             // The game let go of the account: what it queued is still sent.
                             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(left),
@@ -1035,38 +862,25 @@ impl Account {
                 if c.player_token.is_none() {
                     // No sign-in, no Partii: the game plays on, and whatever it asks fails at once.
                     let (code, message) = refused.unwrap_or_default();
+                    let why = waiting_words(403, &message);
                     {
                         let mut s = lock(&shared);
                         s.error = Some(message.clone());
-                        // No guest took over from the stored player.
-                        if let Some(token) = &cfg.player_token {
-                            s.earner = token_player(token);
-                        }
-                    }
-                    let why = waiting_words(403, &message);
-                    {
-                        // Nothing here sends them again.
-                        let mut s = lock(&shared);
-                        let me = s.earner.clone();
-                        for k in &mut s.kept {
-                            if Some(&k.player) == me.as_ref() && !k.conflict {
-                                (k.again, k.why) = (false, why.clone());
-                            }
-                        }
+                        s.offline = false;
+                        // What's saved waits for the player, as with a sign-in.
+                        s.park(&why, false);
                     }
                     for job in later.into_iter().chain(rx) {
-                        // What the game saves waits for the player, as with a sign-in.
-                        let write = match &job {
-                            Job::Write { slot, .. } => Some(slot.clone()),
-                            _ => None,
-                        };
-                        match keep_job(&shared, cfg.merge, &launch, job, &why, false) {
-                            Some(job) => refuse(job, &shared, &code, &message),
-                            None => say(
-                                &mut lock(&shared),
-                                &write.unwrap_or_default(),
-                                Some((code.clone(), message.clone())),
-                            ),
+                        if let Job::Write(slot) = &job {
+                            let mut s = lock(&shared);
+                            let me = s.me().to_string();
+                            s.park(&why, false);
+                            // A token that doesn't say whose it is: nobody to keep it for.
+                            s.kept.retain(|k| !me.is_empty() || !k.player.is_empty());
+                            say(&mut s, slot, Some((code.clone(), message.clone())));
+                            s.say_not_kept();
+                        } else {
+                            refuse(job, &shared, &code, &message);
                         }
                     }
                     return;
@@ -1085,13 +899,10 @@ impl Account {
                         &[],
                         Some(json!({ "provider": "launch", "ticket": ticket, "game": cfg.game })),
                     ) {
-                        if v["ok"] == true {
-                            c.player_token = v["player_token"]
-                                .as_str()
-                                .map(str::to_string)
-                                .or(c.player_token.take());
-                            someone_else |=
-                                signed_in(&shared, &v, v["merged"] == true, &ach_path, cfg.merge);
+                        if let Some(token) = token_of(&v) {
+                            c.player_token = Some(token);
+                            let merged = v["merged"] == true;
+                            signed_in(&shared, &v, merged, false, &store, cfg.merge);
                             refused = None;
                         }
                     }
@@ -1099,7 +910,7 @@ impl Account {
                 lock(&shared).player_token = c.player_token.clone();
                 if lock(&shared).providers.is_none() {
                     if let Ok(v) = c.json("playersMe", &[], None) {
-                        signed_in(&shared, &v, false, &ach_path, cfg.merge);
+                        signed_in(&shared, &v, false, false, &store, cfg.merge);
                     }
                 }
                 refresh(&c, &cfg.game, &shared, &cache_path);
@@ -1109,37 +920,20 @@ impl Account {
                 {
                     let mut s = lock(&shared);
                     if s.player_id == before {
-                        // The same player after all (a guest's old token, renewed): their writes count.
-                        someone_else = false;
+                        // The same player after all (a guest's old token, renewed).
                     } else if s.is_guest() == Some(false) {
                         s.player_change = Some(PlayerChange::SignedIn);
                     } else {
                         s.player_change = ended;
                     }
-                    new_view(&mut s, someone_else);
-                }
-                if tries > 0 {
-                    // Written while the last try was under way, before the saves were here: the
-                    // same as the ones before it.
-                    while let Ok(job) = rx.try_recv() {
-                        let seen = lock(&shared).view;
-                        if matches!(&job, Job::Write { view, .. } if *view < seen) {
-                            let merge = cfg.merge;
-                            later.extend(keep_job(
-                                &shared,
-                                merge,
-                                &launch,
-                                job,
-                                TRYING_AGAIN,
-                                true,
-                            ));
-                        } else {
-                            later.push_back(job);
-                        }
+                    s.moving = None;
+                    s.offline = false;
+                    if let Some((_, message)) = &refused {
+                        s.error = Some(message.clone());
                     }
                 }
                 send_kept(&c, &cfg, &shared, Round::SignedIn);
-                sync_achievements(&c, &cfg.game, &shared, &ach_path);
+                sync_achievements(&c, &cfg.game, &shared);
                 {
                     let mut s = lock(&shared);
                     s.ready = true;
@@ -1151,7 +945,7 @@ impl Account {
                         Next::SendAgain => {
                             send_kept(&c, &cfg, &shared, Round::Timer);
                             if lock(&shared).unlocks_next.is_some() {
-                                send_achievements(&c, &cfg.game, &shared, &ach_path);
+                                send_achievements(&c, &cfg.game, &shared);
                             }
                             continue;
                         }
@@ -1161,9 +955,9 @@ impl Account {
                         Job::Refresh => {
                             refresh(&c, &cfg.game, &shared, &cache_path);
                             send_kept(&c, &cfg, &shared, Round::SignedIn);
-                            send_achievements(&c, &cfg.game, &shared, &ach_path);
+                            send_achievements(&c, &cfg.game, &shared);
                         }
-                        Job::Achievements => send_achievements(&c, &cfg.game, &shared, &ach_path),
+                        Job::Achievements => send_achievements(&c, &cfg.game, &shared),
                         Job::Items => fetch_items(&c, &cfg.game, &shared),
                         Job::Buy {
                             item,
@@ -1252,12 +1046,7 @@ impl Account {
                                 std::thread::spawn(move || watch_purchase(&c, &game, &st, &cache));
                             }
                         }
-                        Job::Write {
-                            slot,
-                            contents,
-                            view,
-                            player,
-                        } => write_save(&c, &cfg, &shared, &slot, &contents, view, player),
+                        Job::Write(slot) => send_new(&c, &cfg, &shared, &slot),
                         Job::Checkout => {
                             let out = match c.json(
                                 "storeCheckout",
@@ -1284,19 +1073,15 @@ impl Account {
                             // With the guest's token along, the platform links the
                             // identity to it, or merges it into the account.
                             let out = match c.json("playersLogin", &[], Some(body)) {
-                                Ok(v) if v["ok"] == true => {
-                                    c.player_token = v["player_token"].as_str().map(str::to_string);
-                                    let someone_else = signed_in(
-                                        &shared,
-                                        &v,
-                                        v["merged"] == true,
-                                        &ach_path,
-                                        cfg.merge,
-                                    );
+                                Ok(v) if token_of(&v).is_some() => {
+                                    c.player_token = token_of(&v);
+                                    lock(&shared).forgotten = false;
+                                    let merged = v["merged"] == true;
+                                    signed_in(&shared, &v, merged, false, &store, cfg.merge);
                                     after_login(&c, &cfg, &shared, &cache_path);
-                                    sync_achievements(&c, &cfg.game, &shared, &ach_path);
+                                    sync_achievements(&c, &cfg.game, &shared);
                                     let mut s = lock(&shared);
-                                    new_view(&mut s, someone_else);
+                                    s.moving = None;
                                     s.player_change = Some(PlayerChange::SignedIn);
                                     Ok(())
                                 }
@@ -1348,12 +1133,17 @@ impl Account {
                             }
                         }
                         Job::SignedIn(v, merged) => {
+                            if v["player_token"].as_str().is_none_or(str::is_empty) {
+                                lock(&shared).login = Some(Err("sign-in refused".into()));
+                                continue;
+                            }
                             c.player_token = v["player_token"].as_str().map(str::to_string);
-                            let someone_else = signed_in(&shared, &v, merged, &ach_path, cfg.merge);
+                            lock(&shared).forgotten = false;
+                            signed_in(&shared, &v, merged, false, &store, cfg.merge);
                             after_login(&c, &cfg, &shared, &cache_path);
-                            sync_achievements(&c, &cfg.game, &shared, &ach_path);
+                            sync_achievements(&c, &cfg.game, &shared);
                             let mut s = lock(&shared);
-                            new_view(&mut s, someone_else);
+                            s.moving = None;
                             s.player_change = Some(PlayerChange::SignedIn);
                             s.login = Some(Ok(()));
                         }
@@ -1364,10 +1154,12 @@ impl Account {
         Account {
             st,
             jobs: tx,
-            achievements_path,
+            files,
+            cache_file,
             edge,
             key,
             game,
+            merge,
             analytics,
             session,
         }
@@ -1485,7 +1277,10 @@ impl Account {
     /// itself says "Not saved yet, trying again".
     pub fn error(&self) -> Option<String> {
         let s = lock(&self.st);
-        let save = || s.kept_now().last().map(|k| k.why.clone());
+        let save = || {
+            let why = s.kept_now().map(|k| &k.why).filter(|w| !w.is_empty());
+            why.last().cloned()
+        };
         // Offline since the start: that the save waits says more to a player than the network's words.
         let offline = !s.ready && s.kept_now().any(|k| k.again);
         s.error
@@ -1568,20 +1363,11 @@ impl Account {
     pub fn take_checkout(&self) -> Option<Result<String, String>> {
         lock(&self.st).checkout.take()
     }
-    /// A slot's JSON text: this player's save that still waits on this device, also without a
-    /// connection (`save_waits`), else as last seen on the platform. None if empty or not fetched.
+    /// A slot's JSON text: this player's save that Partii doesn't have yet (`save_waits`), else the
+    /// last copy Partii had, also without a connection. None if there is none. Without a connection
+    /// that may mean this device never saw one: what the game writes then doesn't go over it.
     pub fn read_save(&self, slot: &str) -> Option<String> {
-        let mut s = lock(&self.st);
-        if s.kept_now().any(|k| k.slot == slot) {
-            let k = s.unsent(slot)?;
-            // The game knows of it now: what it writes next takes its place.
-            k.fresh = true;
-            return Some(k.data.to_string()).filter(|t| t != "null");
-        }
-        s.saves
-            .get(slot)
-            .map(|(_, t)| t.clone())
-            .filter(|t| t != "null")
+        lock(&self.st).read(slot)
     }
     /// Is what `read_save` gives not on the platform yet? For a game that wants to say "Only on
     /// this device so far".
@@ -1596,27 +1382,18 @@ impl Account {
     }
     /// Queue a write of JSON text (it is stored as parsed JSON) to a slot. True: queued, not
     /// stored yet. If it can't be stored, `take_save_error` says why. If another device saved
-    /// meanwhile, `AccountConfig::merge` combines both; without one this write goes over theirs.
+    /// meanwhile, `AccountConfig::merge` combines both. Without one this write goes over theirs if
+    /// it was made from what the game read; if it had to wait, or the game never read the slot,
+    /// theirs stays and `take_save_conflict` has this one.
     pub fn write_save(&self, slot: &str, contents: &str) -> bool {
-        let (view, player) = {
-            let mut s = lock(&self.st);
-            s.pending += 1;
-            (s.view, s.earner.clone())
-        };
-        let ok = self
-            .jobs
-            .send(Job::Write {
-                slot: slot.to_string(),
-                contents: contents.to_string(),
-                view,
-                player,
-            })
-            .is_ok();
-        if !ok {
-            let mut s = lock(&self.st);
-            s.pending = s.pending.saturating_sub(1);
+        if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(contents) {
+            let problem = ("bad_json".to_string(), e.to_string());
+            say(&mut lock(&self.st), slot, Some(problem));
+            return true;
         }
-        ok
+        // Kept first, so it's there whatever happens to the sending.
+        lock(&self.st).write(self.merge, slot, contents);
+        self.jobs.send(Job::Write(slot.to_string())).is_ok()
     }
     /// Writes the platform hasn't stored yet: not answered, or waiting on this device (one per
     /// slot, the newest). It stays above 0 while there's no connection, while Partii is down, and
@@ -1633,8 +1410,7 @@ impl Account {
     /// }
     /// ```
     pub fn pending_writes(&self) -> usize {
-        let s = lock(&self.st);
-        s.pending + s.kept_now().count()
+        lock(&self.st).kept_now().count()
     }
     /// A write that wasn't stored, once each (the newest per slot; a later write of
     /// the slot that is stored clears it). These wait on this device, and a newer write of the
@@ -1649,8 +1425,15 @@ impl Account {
     /// If another device saved meanwhile, your `merge` combines both; without one the other
     /// device's stays, this says "conflict", and `take_save_conflict` has yours.
     ///
-    /// Anything else (too large, a bad slot name, "bad_json", …) can never be stored and isn't
-    /// sent again.
+    /// "too_slow": it ran out of time again and again, too much for this connection. It waits for the
+    /// next start, sign-in or `refresh`.
+    ///
+    /// About this device: "not_kept" (it can't be written here, a full disk, and Partii doesn't have
+    /// it either: don't let the player quit without a word) and "damaged" (one that waited can't be
+    /// read any more).
+    ///
+    /// What Partii says can never be stored ("bad_request": over 2 MB or a bad slot name,
+    /// "server_writes", "not_found") and "bad_json" isn't sent again.
     pub fn take_save_error(&self) -> Option<SaveError> {
         let mut s = lock(&self.st);
         (!s.save_errors.is_empty()).then(|| s.save_errors.remove(0))
@@ -1671,17 +1454,36 @@ impl Account {
         if !s.ready {
             return None;
         }
-        let me = s.earner.clone();
-        let i = s
-            .kept
-            .iter()
-            .position(|k| k.conflict && Some(&k.player) == me.as_ref())?;
-        let k = s.kept.remove(i);
-        s.write_kept();
+        let k = s.take_conflict()?;
+        s.taken.insert(k.slot.clone(), k.data.clone());
         Some(SaveConflict {
             slot: k.slot,
-            contents: k.data.to_string(),
+            contents: k.data,
         })
+    }
+
+    /// Remove what this device keeps of the player who plays now: the copy of their saves, saves
+    /// and achievements Partii doesn't have yet (check `pending_writes` first), what they own. For
+    /// a sign-out on a device that others use. What's on Partii stays. Then drop the account and
+    /// start it again without the token; until someone signs in, this one keeps nothing on the
+    /// device.
+    pub fn forget_player(&self) {
+        let (me, others) = {
+            let mut s = lock(&self.st);
+            let me = s.me().to_string();
+            s.forgotten = true;
+            s.kept.retain(|k| k.player != me);
+            s.saves.clear();
+            s.given.clear();
+            s.taken.clear();
+            s.save_errors.clear();
+            s.achieved.clear();
+            s.owns = None;
+            s.unlocks.retain(|a| a.player.as_deref() != Some(&me));
+            (me, s.unlocks.clone())
+        };
+        self.files.forget(&me, &others);
+        let _ = std::fs::remove_file(&self.cache_file);
     }
 
     /// Record an event: a name like "level_complete" ([a-z][a-z0-9_.]*)
@@ -1723,7 +1525,6 @@ impl Account {
     }
     fn queue_achievement(&self, id: &str, progress: Option<u64>) {
         {
-            // The state lock also guards the queue file (the worker edits it too).
             let mut s = lock(&self.st);
             if s.achieved.contains(id) {
                 return;
@@ -1731,18 +1532,19 @@ impl Account {
             if progress.is_none() {
                 s.achieved.insert(id.to_string());
             }
-            let mut q = read_queue(&self.achievements_path);
-            let player = s.earner.clone();
-            q.retain(|a| {
+            let player = s.moving.clone().or(s.earner.clone());
+            s.unlocks.retain(|a| {
                 !(a.id == id && a.player == player && progress.is_some() && a.progress.is_some())
             });
-            q.push(QueuedAchievement {
+            let a = QueuedAchievement {
                 id: id.to_string(),
                 progress,
                 at: now_ms(),
                 player,
-            });
-            write_queue(&self.achievements_path, &q);
+            };
+            s.unlocks_known.insert(a.key());
+            s.unlocks.push(a);
+            s.queue_changed();
         }
         let _ = self.jobs.send(Job::Achievements);
     }
@@ -1765,6 +1567,7 @@ impl Account {
     /// On quit: records session_end {secs} and sends what's queued, waiting
     /// up to `wait`. True when everything went; the rest is sent next launch.
     pub fn end_session(&self, wait: std::time::Duration) -> bool {
+        self.files_done();
         self.analytics.end_session(&self.session, wait)
     }
 }
@@ -1776,28 +1579,25 @@ fn read_queue(path: &Path) -> Vec<QueuedAchievement> {
         .unwrap_or_default()
 }
 
-fn write_queue(path: &Path, q: &[QueuedAchievement]) {
-    if q.is_empty() {
-        let _ = std::fs::remove_file(path);
-    } else {
-        let _ = std::fs::write(path, serde_json::to_string(q).unwrap_or_default());
-    }
-}
-
 /// Send this player's queued achievements in order. Answered ones leave the queue, an id the
 /// game doesn't define too (it won't start working by retrying). A network failure keeps the rest
 /// for later, by the same growing pauses as a save (`unlocks_next`); a refusal because of who's
 /// signed in, until they sign in again or something else is sent.
-fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
+fn send_achievements(c: &Client, game: &str, st: &Mutex<State>) {
     let early = lock(st).unlocks_next.is_some_and(|t| t > Instant::now());
-    if c.player_token.is_none() || early {
+    if early {
+        return;
+    }
+    if c.player_token.is_none() {
+        lock(st).unlocks_next = None;
         return;
     }
     loop {
         let next = {
             let s = lock(st);
-            let mut q = read_queue(path).into_iter();
+            let mut q = s.unlocks.iter();
             q.find(|a| a.player.is_some() && a.player == s.player_id)
+                .cloned()
         };
         let Some(a) = next else {
             lock(st).unlocks_next = None;
@@ -1813,7 +1613,8 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
             &[("game", game), ("achievement", a.id.as_str())],
             Some(body),
         );
-        if reply.unsure() {
+        // No verdict of Partii's: later.
+        if reply.unsure() || (reply.body["ok"] != true && saves::code_of(&reply).is_none()) {
             let mut s = lock(st);
             s.unlocks_refused = Some(TRYING_AGAIN.into());
             s.unlocks_tries += 1;
@@ -1844,20 +1645,17 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
             });
         }
         // The game may have queued more meanwhile: drop just the one sent.
-        let mut q = read_queue(path);
-        if let Some(i) = q
-            .iter()
-            .position(|d| d.id == a.id && d.at == a.at && d.player == a.player)
-        {
-            q.remove(i);
+        let at = |d: &QueuedAchievement| d.key() == a.key() && d.player == a.player;
+        if let Some(i) = s.unlocks.iter().position(at) {
+            s.unlocks.remove(i);
         }
-        write_queue(path, &q);
+        s.queue_changed();
     }
 }
 
 /// After sign-in: send what's queued, then learn what's already unlocked.
-fn sync_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
-    send_achievements(c, game, st, path);
+fn sync_achievements(c: &Client, game: &str, st: &Mutex<State>) {
+    send_achievements(c, game, st);
     if let Ok(v) = c.json("playersAchievements", &[("game", game)], None) {
         if let Some(list) = v["achievements"].as_array() {
             let mut s = lock(st);
@@ -1972,7 +1770,13 @@ fn refresh(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
         .filter(|e| e["game"] == game)
         .filter_map(|e| e["sku"].as_str().map(str::to_string))
         .collect();
-    lock(st).owns = Some(owns.clone());
+    {
+        let mut s = lock(st);
+        s.owns = Some(owns.clone());
+        if s.forgotten {
+            return;
+        }
+    }
     let cached = Cached {
         game: game.into(),
         owns,
@@ -1988,7 +1792,6 @@ fn refresh(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
 fn refuse(job: Job, st: &Mutex<State>, code: &str, message: &str) {
     let (code, message) = (code.to_string(), message.to_string());
     match job {
-        Job::Write { slot, .. } => wrote(st, slot, Err((code, message))),
         Job::Login(_) | Job::SteamBrowser(_) => lock(st).login = Some(Err(message)),
         Job::Checkout => lock(st).checkout = Some(Err(message)),
         Job::Receipt(_) => lock(st).receipt = Some(Err((code, message))),
@@ -1999,19 +1802,13 @@ fn refuse(job: Job, st: &Mutex<State>, code: &str, message: &str) {
             item,
             status: BuyStatus::Failed(message),
         }),
-        Job::Refresh
+        Job::Write(_)
+        | Job::Refresh
         | Job::SignedIn(..)
         | Job::Achievements
         | Job::WatchPurchase(_)
         | Job::Items => {}
     }
-}
-
-/// A queued write is answered.
-fn wrote(st: &Mutex<State>, slot: String, done: Result<(), (String, String)>) {
-    let mut s = lock(st);
-    s.pending = s.pending.saturating_sub(1);
-    say(&mut s, &slot, done.err());
 }
 
 /// What `take_save_error` says of this slot from here on.
@@ -2055,243 +1852,10 @@ fn next_job(rx: &Receiver<Job>, later: &mut VecDeque<Job>, st: &Mutex<State>) ->
     }
 }
 
-/// The game wrote a slot, in `view`, as `player`. It's on disk before it's sent, so a game that's
-/// closed meanwhile loses nothing.
-fn write_save(
-    c: &Client,
-    cfg: &AccountConfig,
-    st: &Mutex<State>,
-    slot: &str,
-    contents: &str,
-    view: u64,
-    player: Option<String>,
-) {
-    let answer = |done| wrote(st, slot.to_string(), done);
-    let data: Value = match serde_json::from_str(contents) {
-        Ok(data) => data,
-        Err(e) => return answer(Err(("bad_json".to_string(), e.to_string()))),
-    };
-    if view < lock(st).view_from {
-        let message = "another player signed in before this was saved";
-        if let Some(player) = player {
-            let why = waiting_words(403, message);
-            let kept = KeptSave::new(slot, data, 0, player, why);
-            keep_save(&mut lock(st), cfg.merge, kept);
-        }
-        return answer(Err(("player_changed".to_string(), message.to_string())));
-    }
-    // One kept from an earlier start, which couldn't be sent then: first, so this write, which
-    // hasn't seen it, is merged with it.
-    let unseen = lock(st)
-        .unsent(slot)
-        .filter(|k| !k.fresh)
-        .map(|k| !k.again || k.due());
-    if unseen == Some(true) {
-        send_one(c, cfg, st, slot, true);
-    }
-    let waited = {
-        let mut s = lock(st);
-        let Some(me) = s.earner.clone() else {
-            drop(s);
-            // A token that doesn't say whose it is, and Partii won't either: nobody to keep it for.
-            let mut once = KeptSave::new(slot, data, 0, String::new(), String::new());
-            return answer(match put_save(c, cfg, st, &mut once, false) {
-                Put::Stored => Ok(()),
-                Put::Conflict(message) => Err(("conflict".into(), message)),
-                Put::No(reply) => Err(refusal(&reply.body)),
-            });
-        };
-        let old = s.unsent(slot).map(|k| k.again && !k.due());
-        let base = if view < s.view || unseen.is_some() {
-            // It never saw what the platform has: a conflict to merge.
-            0
-        } else {
-            let seen = s.saves.get(slot).map(|(rev, _)| *rev);
-            seen.unwrap_or_else(|| s.revs.of(&me, slot))
-        };
-        let new = KeptSave::new(slot, data, base, me, String::new());
-        keep_save(&mut s, cfg.merge, new);
-        if old == Some(true) {
-            // This slot is waiting to be sent again: the newest goes then.
-            s.pending = s.pending.saturating_sub(1);
-            return;
-        }
-        old.is_some()
-    };
-    let done = send_one(c, cfg, st, slot, waited).result;
-    let stored = done.is_ok();
-    answer(done);
-    if stored {
-        // Partii takes this player's saves: the ones that wait may work too.
-        send_kept(c, cfg, st, Round::Stored);
-    }
-}
-
-/// How sending a write went.
-enum Put {
-    Stored,
-    /// Another device's save stays; it's in the mirror now.
-    Conflict(String),
-    No(Reply),
-}
-
-/// Write `k`; on a conflict, merge with the newer copy and write again. `k` ends up as it was last
-/// sent. `waited`: it isn't the game's latest word, so without a merge a newer copy stays.
-fn put_save(
-    c: &Client,
-    cfg: &AccountConfig,
-    st: &Mutex<State>,
-    k: &mut KeptSave,
-    waited: bool,
-) -> Put {
-    let game = cfg.game.as_str();
-    for _ in 0..3 {
-        let reply = call(
-            c,
-            "savesPut",
-            &[("game", game), ("slot", k.slot.as_str())],
-            Some(json!({ "base_rev": k.base, "data": k.data })),
-        );
-        let v = &reply.body;
-        if v["ok"] == true {
-            let rev = v["save"]["rev"].as_i64().unwrap_or(k.base + 1);
-            lock(st).saw(&k.slot, rev, k.data.to_string());
-            return Put::Stored;
-        }
-        if reply.unsure() || refusal(v).0 != "conflict" {
-            return Put::No(reply);
-        }
-        let theirs = &v["theirs"];
-        let rev = theirs["rev"].as_i64().unwrap_or(0);
-        lock(st).saw(&k.slot, rev, theirs["data"].to_string());
-        k.base = rev;
-        let print = print_of(&theirs["data"]);
-        if rev > 0 && print == print_of(&k.data) {
-            return Put::Stored;
-        }
-        if rev == 0 || k.sent.contains(&print) {
-            // Nothing there, or this device's own earlier write, whose answer never came.
-            continue;
-        }
-        match cfg.merge {
-            Some(merge) => {
-                let merged = merge(&k.slot, &k.data.to_string(), &theirs["data"].to_string());
-                if let Some(merged) = merged.and_then(|m| serde_json::from_str(&m).ok()) {
-                    k.data = merged;
-                }
-            }
-            None if waited => {
-                return Put::Conflict("another device saved meanwhile, and its save stayed".into())
-            }
-            None => {}
-        }
-    }
-    Put::Conflict("the save kept changing on another device".into())
-}
-
-struct Sent {
-    result: Result<(), (String, String)>,
-    /// Nobody is served now: no answer, or too many requests.
-    stop: bool,
-}
-
-/// Send this player's waiting write of the slot. It leaves the queue once Partii has it or can never
-/// have it.
-fn send_one(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str, waited: bool) -> Sent {
-    let sent = |result, stop| Sent { result, stop };
-    let Some(mut k) = lock(st).unsent(slot).cloned() else {
-        return sent(Ok(()), false);
-    };
-    let done = put_save(c, cfg, st, &mut k, waited);
-    // Only this thread adds or sends them, so it's still the same one.
-    let mut s = lock(st);
-    let (player, slot) = (k.player.clone(), k.slot.clone());
-    s.kept
-        .retain(|x| x.conflict || x.player != player || x.slot != slot);
-    let answer = match done {
-        Put::Stored => sent(Ok(()), false),
-        Put::Conflict(message) => {
-            k.conflict = true;
-            s.kept
-                .retain(|x| !x.conflict || x.player != player || x.slot != slot);
-            s.kept.push(k);
-            sent(Err(("conflict".into(), message)), false)
-        }
-        Put::No(reply) => {
-            let (code, message) = refusal(&reply.body);
-            let unsure = reply.unsure();
-            if unsure || waits(reply.status, &code) {
-                k.again = unsure;
-                k.why = if unsure {
-                    TRYING_AGAIN.into()
-                } else {
-                    waiting_words(reply.status, &message)
-                };
-                if unsure {
-                    let print = print_of(&k.data);
-                    k.sent.retain(|p| *p != print);
-                    k.sent.push(print);
-                    // The oldest are the least likely to be the one that landed.
-                    let extra = k.sent.len().saturating_sub(32);
-                    k.sent.drain(..extra);
-                }
-                k.put_off(reply.wait);
-                s.kept.push(k);
-            }
-            let stop = matches!(reply.status, NO_ANSWER | 429);
-            sent(Err((code, message)), stop)
-        }
-    };
-    s.write_kept();
-    answer
-}
-
-/// What sets off a round of `send_kept`.
-#[derive(Clone, Copy, PartialEq)]
-enum Round {
-    /// A sign-in, or the game asked (`refresh`): what waits for the player goes at once.
-    SignedIn,
-    /// Another write was stored.
-    Stored,
-    /// The next try of one that couldn't be sent.
-    Timer,
-}
-
-/// Send the writes that wait for the player who plays now, each at most once.
-fn send_kept(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, round: Round) {
-    let goes = |k: &KeptSave| match round {
-        Round::SignedIn => !k.again || k.due(),
-        Round::Stored => k.due(),
-        Round::Timer => k.again && k.due(),
-    };
-    let waiting: Vec<(String, bool)> = {
-        let s = lock(st);
-        let waiting = s.kept_now().filter(|k| goes(k));
-        waiting.map(|k| (k.slot.clone(), k.again)).collect()
-    };
-    for (i, (slot, again)) in waiting.iter().enumerate() {
-        let Sent { result, stop } = send_one(c, cfg, st, slot, true);
-        let mut s = lock(st);
-        // The same as before isn't said again.
-        let same = s.unsent(slot).is_some_and(|k| k.again == *again);
-        if !same {
-            say(&mut s, slot, result.err());
-        }
-        if stop {
-            // The others would get the same answer.
-            let until = s.unsent(slot).and_then(|k| k.next);
-            for (slot, _) in &waiting[i + 1..] {
-                if let Some(k) = s.unsent(slot) {
-                    k.next = until;
-                }
-            }
-            return;
-        }
-    }
-}
-
-/// A merge that unions two JSON objects (this device's keys win). Handy
-/// for saves that are maps of independent entries.
+/// A merge that unions two JSON objects, for saves that are maps of independent entries. Where both
+/// have a key, this device's wins; but Partii's wins over a save that had to wait here (no
+/// connection, signed out) or that was written without reading what was there: that one is older, or
+/// knew less. For numbers that only go up (a level, coins), write your own that keeps the higher one.
 pub fn merge_objects(_slot: &str, mine: &str, theirs: &str) -> Option<String> {
     let (Ok(Value::Object(m)), Ok(Value::Object(mut t))) = (
         serde_json::from_str::<Value>(mine),
@@ -2299,8 +1863,11 @@ pub fn merge_objects(_slot: &str, mine: &str, theirs: &str) -> Option<String> {
     ) else {
         return None;
     };
+    let theirs_win = saves::merging_a_waited_save();
     for (k, v) in m {
-        t.insert(k, v);
+        if !theirs_win || !t.contains_key(&k) {
+            t.insert(k, v);
+        }
     }
     serde_json::to_string(&Value::Object(t)).ok()
 }
@@ -2323,6 +1890,16 @@ fn fetch_items(c: &Client, game: &str, st: &Arc<Mutex<State>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What waits in the files of the game "g", as the next start finds it.
+    fn kept_on_disk(dir: &Path) -> Vec<KeptSave> {
+        files_of(dir).load().0
+    }
+
+    fn files_of(dir: &Path) -> Store {
+        let queue = dir.join("partii-achievements-g.json");
+        Store::new(dir.join("partii-saves-g"), queue)
+    }
 
     #[test]
     fn files_map_to_slots() {
@@ -2557,6 +2134,7 @@ mod tests {
         a.achievement_progress("hundred", 25);
         assert!(a.achieved("first_win"));
         assert!(!a.achieved("hundred"));
+        a.files_done();
         let q: Vec<QueuedAchievement> = serde_json::from_str(
             &std::fs::read_to_string(dir.join("partii-achievements-offline.json")).unwrap(),
         )
@@ -3537,7 +3115,7 @@ mod tests {
                 cloud.lock().unwrap()["p_sam/progress"],
                 (2, json!({"level":3}))
             );
-            assert!(!dir.join("partii-saves-g.json").exists());
+            assert!(kept_on_disk(&dir).is_empty());
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -3611,7 +3189,8 @@ mod tests {
                     ("progress", r#"{"coins":5}"#)
                 );
                 assert_eq!(a.take_save_conflict(), None);
-                assert!(!dir.join("partii-saves-g.json").exists());
+                a.files_done();
+                assert!(kept_on_disk(&dir).is_empty());
                 // Written again, it's the save.
                 a.write_save(&mine.slot, &mine.contents);
                 until("saved", || a.pending_writes() == 0);
@@ -3627,7 +3206,7 @@ mod tests {
     #[test]
     fn a_save_written_offline_is_there_after_a_restart() {
         for merge in [None, Some(merge_objects as Merge)] {
-            for elsewhere in [false, true] {
+            for (reads, elsewhere) in [(true, false), (true, true), (false, false), (false, true)] {
                 let dir = new_dir("offline");
                 let cloud = Cloud::default();
                 let (edge, _) = fake(partii(cloud.clone(), false));
@@ -3637,35 +3216,38 @@ mod tests {
                 drop(a);
                 // Started without a connection: saved twice, then closed.
                 let a = launch(&dir, OFFLINE, None);
+                if reads {
+                    // The last copy Partii had is on this device.
+                    let there = a.read_save("progress");
+                    assert_eq!(there.as_deref(), Some(r#"{"level":1}"#));
+                    assert!(!a.save_waits("progress"));
+                }
                 a.write_save("progress", r#"{"level":2}"#);
                 a.write_save("progress", r#"{"level":3}"#);
                 until("kept", || a.error().as_deref() == Some(TRYING));
-                until("both", || {
-                    let kept = read_kept(&dir.join("partii-saves-g.json"));
-                    kept.len() == 1 && kept[0].data == json!({"level":3})
-                });
-                until("one", || a.pending_writes() == 1);
+                a.files_done();
+                let kept = kept_on_disk(&dir);
+                assert_eq!((kept.len(), &*kept[0].data), (1, r#"{"level":3}"#));
+                assert_eq!(a.pending_writes(), 1);
                 drop(a);
+                let newer = json!({"level":7,"hat":"red"});
                 if elsewhere {
-                    put(
-                        &cloud,
-                        "p_guest/progress",
-                        2,
-                        json!({"level":7,"hat":"red"}),
-                    );
+                    put(&cloud, "p_guest/progress", 2, newer.clone());
                 }
-                // Unchanged since this device last saw it: the save made offline is the save.
                 let a = play(&dir, &edge, None, merge);
                 assert_eq!((a.pending_writes(), a.error()), (0, None));
-                let want = match (elsewhere, merge.is_some()) {
-                    (false, _) => json!({"level":3}),
-                    (true, true) => json!({"level":3,"hat":"red"}),
-                    (true, false) => json!({"level":7,"hat":"red"}),
+                // Made from what's still on Partii, the save made offline is the save. Else it's
+                // not written over what the game didn't see.
+                let want = match (reads, elsewhere) {
+                    (true, false) => json!({"level":3}),
+                    (false, false) => json!({"level":1}),
+                    (_, true) => newer,
                 };
                 assert_eq!(cloud.lock().unwrap()["p_guest/progress"].1, want);
+                let lost = (elsewhere || !reads) && merge.is_none();
                 assert_eq!(
                     a.take_save_conflict().map(|c| c.contents),
-                    (elsewhere && merge.is_none()).then(|| r#"{"level":3}"#.to_string())
+                    lost.then(|| r#"{"level":3}"#.to_string())
                 );
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -3695,7 +3277,7 @@ mod tests {
             refusal_of(&a);
             assert_eq!(
                 a.read_save("progress").as_deref(),
-                Some(r#"{"key":1,"level":2}"#)
+                Some(r#"{"level":2,"key":1}"#)
             );
             assert!(a.save_waits("progress"));
             drop(a);
@@ -3704,7 +3286,7 @@ mod tests {
             let a = launch(&dir, OFFLINE, None);
             assert_eq!(
                 a.read_save("progress").as_deref(),
-                Some(r#"{"key":1,"level":2}"#)
+                Some(r#"{"level":2,"key":1}"#)
             );
             assert!(a.save_waits("progress") && !a.save_waits("other"));
             assert_eq!(a.pending_writes(), 1);
@@ -3813,6 +3395,7 @@ mod tests {
         until("sent", || cloud.lock().unwrap().len() == 3);
         until("said", || a.error().is_none());
         assert_eq!(a.take_unlocked(), ["first", "second", "third"]);
+        a.files_done();
         assert!(!dir.join("partii-achievements-g.json").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4008,13 +3591,15 @@ mod tests {
             assert_eq!(refusal_of(&a).code, code);
             assert_eq!(a.pending_writes(), 1);
             assert_eq!(a.error().as_deref(), Some(code));
+            // (What comes with a start may still be under way.)
+            settle(500);
             let asked = seen.lock().unwrap().len();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             assert_eq!(seen.lock().unwrap().len(), asked);
-            let kept = read_kept(&dir.join("partii-saves-g.json"));
+            let kept = kept_on_disk(&dir);
             assert_eq!(
                 (kept[0].player.as_str(), &kept[0].data),
-                ("p_sam", &json!({"level":2}))
+                ("p_sam", &r#"{"level":2}"#.to_string())
             );
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -4082,7 +3667,7 @@ mod tests {
         until("saved", || a.pending_writes() == 0);
         assert_eq!(
             cloud.lock().unwrap()["p_sam/progress"].1,
-            json!({"level":1,"hat":"red"})
+            json!({"level":9,"hat":"red"})
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4113,5 +3698,567 @@ mod tests {
             assert_eq!(got, ["p_sam/unlock/first"]);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+    // ---- What a review of the save kit found. The first helpers know the files; the rest
+    // is the public API.
+
+    /// The files that hold what waits.
+    fn waiting_files(dir: &Path) -> Vec<PathBuf> {
+        let all = std::fs::read_dir(dir.join("partii-saves-g"));
+        let all = all.into_iter().flatten().flatten().map(|e| e.path());
+        all.filter(|p| p.extension().is_some_and(|x| x == "wait"))
+            .collect()
+    }
+
+    /// From here on nothing can be written there (a full disk), or it can again.
+    #[cfg(unix)]
+    fn disk_full(dir: &Path, full: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(if full { 0o500 } else { 0o700 });
+        std::fs::set_permissions(dir.join("partii-saves-g"), mode).unwrap();
+    }
+
+    fn settle(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    /// A game's own merge: the higher level.
+    fn higher(_: &str, mine: &str, theirs: &str) -> Option<String> {
+        let level = |s: &str| serde_json::from_str::<Value>(s).unwrap()["level"].as_i64();
+        Some(
+            if level(mine) >= level(theirs) {
+                mine
+            } else {
+                theirs
+            }
+            .to_string(),
+        )
+    }
+
+    fn launch_with(dir: &Path, edge: &str, merge: Option<Merge>) -> Account {
+        Account::start(AccountConfig {
+            edge: edge.into(),
+            key: Some("pk_x".into()),
+            game: "g".into(),
+            data_dir: dir.into(),
+            slots: vec!["progress".into()],
+            merge,
+            analytics: false,
+            ..AccountConfig::default()
+        })
+    }
+
+    const MERGES: [Option<Merge>; 3] = [None, Some(merge_objects), Some(higher)];
+
+    /// Partii that can be `down`: 503 for everything, or only for saves being written.
+    fn may_fail(cloud: Cloud, all: bool) -> (String, Arc<Mutex<bool>>) {
+        let (up, down) = (partii(cloud, false), Arc::new(Mutex::new(false)));
+        let d = down.clone();
+        let (edge, _) = fake(move |c, t, b| {
+            if *d.lock().unwrap() && (all || c.starts_with("PUT")) {
+                return no(503, "down");
+            }
+            up(c, t, b)
+        });
+        (edge, down)
+    }
+
+    #[test]
+    fn a_new_game_begun_offline_never_replaces_progress() {
+        for merge in MERGES {
+            // Closed offline, and online again at the next start; or the connection is back while playing.
+            for restart in [true, false] {
+                let dir = new_dir("begun-offline");
+                let cloud = Cloud::default();
+                let (edge, down) = may_fail(cloud.clone(), true);
+                let a = play(&dir, &edge, None, merge);
+                a.write_save("progress", r#"{"level":50,"hat":"red"}"#);
+                until("saved", || a.pending_writes() == 0);
+                drop(a);
+                *down.lock().unwrap() = true;
+                let a = launch_with(&dir, &edge, merge);
+                until("offline", || a.error().is_some());
+                // The game doesn't look, and begins anew.
+                a.write_save("progress", r#"{"level":1}"#);
+                settle(100);
+                *down.lock().unwrap() = false;
+                let a = if restart {
+                    drop(a);
+                    play(&dir, &edge, None, merge)
+                } else {
+                    until("ready", || a.ready());
+                    a
+                };
+                until("answered", || a.pending_writes() == 0);
+                let want = json!({"level":50,"hat":"red"});
+                assert_eq!(cloud.lock().unwrap()["p_guest/progress"].1, want);
+                let mine = a.take_save_conflict().map(|c| c.contents);
+                assert_eq!(mine.is_some(), merge.is_none(), "{mine:?}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_game_begun_online_without_reading_replaces_nothing() {
+        for merge in MERGES {
+            let dir = new_dir("begun-online");
+            let cloud = Cloud::default();
+            put(&cloud, "p_guest/progress", 7, json!({"level":50}));
+            let (edge, _) = fake(partii(cloud.clone(), false));
+            let a = play(&dir, &edge, None, merge);
+            a.write_save("progress", r#"{"level":1}"#);
+            until("answered", || a.pending_writes() == 0);
+            let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+            assert_eq!(there, json!({"level":50}));
+            // Once it has read it, its own saves count.
+            assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":50}"#));
+            a.write_save("progress", r#"{"level":2}"#);
+            until("answered", || a.pending_writes() == 0);
+            let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+            assert_eq!(there, json!({"level":2}));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn the_last_copy_is_there_offline_and_goes_by_its_player() {
+        let dir = new_dir("copy");
+        let cloud = Cloud::default();
+        let (edge, _) = fake(partii(cloud.clone(), false));
+        let a = play(&dir, &edge, None, None);
+        a.write_save("progress", r#"{"level":50}"#);
+        until("saved", || a.pending_writes() == 0);
+        drop(a);
+        let a = launch(&dir, OFFLINE, None);
+        assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":50}"#));
+        drop(a);
+        let b = launch(&dir, OFFLINE, Some(token_for("p_ada")));
+        assert_eq!(b.read_save("progress"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_processes_of_a_game_keep_each_others_saves() {
+        for merge in MERGES {
+            for slot in ["other", "progress"] {
+                let dir = new_dir("two");
+                let cloud = Cloud::default();
+                let (edge, down) = may_fail(cloud.clone(), false);
+                let b = play(&dir, &edge, None, merge);
+                let a = launch_with(&dir, OFFLINE, merge);
+                a.write_save("progress", r#"{"level":9}"#);
+                until("kept", || !waiting_files(&dir).is_empty());
+                settle(50);
+                // The second one started before the first kept anything.
+                *down.lock().unwrap() = true;
+                b.write_save(slot, r#"{"level":2}"#);
+                refusal_of(&b);
+                settle(100);
+                *down.lock().unwrap() = false;
+                until("sent", || b.pending_writes() == 0);
+                settle(100);
+                drop((a, b));
+                let c = play(&dir, &edge, None, merge);
+                until("sent", || c.pending_writes() == 0);
+                let mut all: Vec<String> = c
+                    .take_save_conflict()
+                    .map(|c| c.contents)
+                    .into_iter()
+                    .collect();
+                all.extend(cloud.lock().unwrap().values().map(|s| s.1.to_string()));
+                assert!(all.iter().any(|t| t == r#"{"level":9}"#), "{slot}: {all:?}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_disk_is_said_and_no_old_file_comes_back() {
+        for merge in MERGES {
+            let dir = new_dir("full");
+            let cloud = Cloud::default();
+            let (edge, down) = may_fail(cloud.clone(), false);
+            *down.lock().unwrap() = true;
+            let a = play(&dir, &edge, None, merge);
+            a.write_save("progress", r#"{"level":1,"coins":5}"#);
+            refusal_of(&a);
+            until("kept", || !waiting_files(&dir).is_empty());
+            settle(50);
+            disk_full(&dir, true);
+            a.write_save("progress", r#"{"level":2,"coins":50}"#);
+            let mut said = Vec::new();
+            until("said", || {
+                said.extend(a.take_save_error().map(|e| e.code));
+                said.iter().any(|c| c == "not_kept")
+            });
+            *down.lock().unwrap() = false;
+            until("sent", || a.pending_writes() == 0);
+            a.write_save("progress", r#"{"level":30,"coins":900}"#);
+            until("sent", || a.pending_writes() == 0);
+            drop(a);
+            disk_full(&dir, false);
+            let a = play(&dir, &edge, None, merge);
+            until("sent", || a.pending_writes() == 0);
+            let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+            assert_eq!(there, json!({"level":30,"coins":900}));
+            assert_eq!((a.take_save_error(), a.take_save_conflict()), (None, None));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_costs_one_save_and_is_said() {
+        let cut: fn(String) -> String = |t| t[..t.len() - 9].to_string();
+        let turned: fn(String) -> String = |t| t.replace("\\\"level\\\":", "\\\"levem\\\":");
+        for damage in [cut, |_| String::new(), turned] {
+            let dir = new_dir("damaged");
+            let cloud = Cloud::default();
+            let (edge, _) = fake(partii(cloud.clone(), false));
+            let a = launch(&dir, OFFLINE, None);
+            a.write_save("a", r#"{"level":9}"#);
+            a.write_save("b", r#"{"level":9}"#);
+            until("kept", || kept_on_disk(&dir).len() == 2);
+            drop(a);
+            let file = waiting_files(&dir).into_iter().max().unwrap();
+            let text = damage(std::fs::read_to_string(&file).unwrap());
+            std::fs::write(&file, text).unwrap();
+            let a = play(&dir, &edge, None, None);
+            let e = a.take_save_error().expect("said");
+            assert_eq!(e.code, "damaged");
+            until("sent", || a.pending_writes() == 0);
+            let good = if e.slot == "a" { "b" } else { "a" };
+            assert_eq!(a.read_save(&e.slot), None);
+            let there = cloud.lock().unwrap().clone();
+            assert_eq!(there.len(), 1);
+            assert_eq!(there[&format!("p_guest/{good}")].1, json!({"level":9}));
+            // Put aside for whoever wants to look, and said once.
+            let mut aside = file.into_os_string();
+            aside.push(".bad");
+            assert!(Path::new(&aside).exists());
+            drop(a);
+            assert_eq!(play(&dir, &edge, None, None).take_save_error(), None);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_old_save_doesnt_undo_newer_progress_with_merge_objects() {
+        let dir = new_dir("old-save");
+        let cloud = Cloud::default();
+        let (edge, _) = fake(partii(cloud.clone(), false));
+        let merge = Some(merge_objects as Merge);
+        let a = play(&dir, &edge, None, merge);
+        a.write_save("progress", r#"{"level":3,"coins":5}"#);
+        until("saved", || a.pending_writes() == 0);
+        drop(a);
+        let a = launch(&dir, OFFLINE, None);
+        a.read_save("progress");
+        a.write_save("progress", r#"{"level":4,"coins":6,"hat":"red"}"#);
+        drop(a);
+        // Weeks later: the other device is at level 80.
+        put(
+            &cloud,
+            "p_guest/progress",
+            40,
+            json!({"level":80,"coins":9000}),
+        );
+        let a = play(&dir, &edge, None, merge);
+        until("sent", || a.pending_writes() == 0);
+        let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+        assert_eq!(there, json!({"level":80,"coins":9000,"hat":"red"}));
+        // A save made while playing on from there is the game's word again.
+        a.read_save("progress");
+        put(&cloud, "p_guest/progress", 50, json!({"level":80,"key":1}));
+        a.write_save("progress", r#"{"level":81}"#);
+        until("sent", || a.pending_writes() == 0);
+        let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+        assert_eq!(there, json!({"level":81,"key":1}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_partiis_own_no_drops_a_save() {
+        for (status, body) in [
+            (200, json!({})),
+            (404, json!({"message":"no route"})),
+            (400, json!({"error":"bad gateway"})),
+            (403, json!({"error":"blocked"})),
+            (
+                400,
+                json!({"ok":false,"error":{"code":"something_new","message":"?"}}),
+            ),
+        ] {
+            let dir = new_dir("not-partii");
+            let up = partii(Cloud::default(), false);
+            let b2 = body.clone();
+            let (edge, _) = fake(move |c, t, b| {
+                if c.starts_with("PUT") {
+                    return (status, b2.clone());
+                }
+                up(c, t, b)
+            });
+            let a = play(&dir, &edge, None, None);
+            a.write_save("progress", r#"{"level":9}"#);
+            refusal_of(&a);
+            assert!(a.save_waits("progress"), "{status} {body}");
+            assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":9}"#));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for code in ["bad_request", "server_writes", "not_found"] {
+            let dir = new_dir("partii-says-no");
+            let up = partii(Cloud::default(), false);
+            let (edge, _) = fake(move |c, t, b| {
+                if c.starts_with("PUT") {
+                    return no(400, code);
+                }
+                up(c, t, b)
+            });
+            let a = play(&dir, &edge, None, None);
+            a.write_save("progress", r#"{"level":9}"#);
+            assert_eq!(refusal_of(&a).code, code);
+            assert_eq!(a.pending_writes(), 0);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sign_in_without_a_token_is_none_and_nothing_spins() {
+        let dir = new_dir("no-token");
+        let up = partii(Cloud::default(), false);
+        let (edge, _) = fake(move |c, t, b| {
+            if c.ends_with("/unlock") {
+                return no(503, "down");
+            } else if c.ends_with("/login") {
+                return (200, json!({"ok":true}));
+            }
+            up(c, t, b)
+        });
+        let a = play(&dir, &edge, None, None);
+        a.unlock_achievement("x");
+        until("tried", || a.error().is_some());
+        a.login("email", json!({"email":"a@example.com","code":"123456"}));
+        let mut done = None;
+        until("answered", || {
+            done = a.take_login();
+            done.is_some()
+        });
+        assert!(done.unwrap().is_err());
+        assert_eq!(a.player_id().as_deref(), Some("p_guest"));
+        // Past the next try, the account's threads rest (a spinning one is busy in every second).
+        settle(2500);
+        let ticks = || -> HashMap<PathBuf, u64> {
+            let all = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+            let of = |p: PathBuf| {
+                let name = std::fs::read_to_string(p.join("comm")).ok()?;
+                let stat = std::fs::read_to_string(p.join("stat")).ok()?;
+                let v = stat.rsplit(')').next()?.split_whitespace().skip(11);
+                let spent = v.take(2).filter_map(|n| n.parse::<u64>().ok()).sum();
+                name.starts_with("partii-account").then_some((p, spent))
+            };
+            all.filter_map(|t| of(t.path())).collect()
+        };
+        let second = || {
+            let before = ticks();
+            settle(1000);
+            let spent = |(p, t): (PathBuf, u64)| t.saturating_sub(*before.get(&p)?).into();
+            ticks().into_iter().filter_map(spent).max().unwrap_or(0u64)
+        };
+        let least = (0..3).map(|_| second()).min().unwrap();
+        assert!(least < 40, "{least}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn achievements_go_once_when_their_file_cant_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let dir = new_dir("queue-ro");
+        let a = launch(&dir, OFFLINE, None);
+        a.unlock_achievement("x");
+        a.unlock_achievement("y");
+        let file = dir.join("partii-achievements-g.json");
+        until("queued", || read_queue(&file).len() == 2);
+        drop(a);
+        let (edge, seen) = fake(unlocks(Default::default(), None, false));
+        // Everything this start needs is there already.
+        drop(play(&new_dir("warm"), &edge, None, None));
+        std::fs::create_dir_all(dir.join("partii-saves-g")).unwrap();
+        mode(&file, 0o444);
+        mode(&dir, 0o555);
+        let a = launch(&dir, &edge, None);
+        until("ready", || a.ready());
+        a.unlock_achievement("z");
+        settle(1500);
+        assert_eq!(count(&seen, "POST /v1/games/g/achievements/"), 3);
+        assert_eq!(a.take_unlocked().len(), 3);
+        mode(&dir, 0o755);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_revision_at_the_top_of_its_range() {
+        let dir = new_dir("top");
+        let up = partii(Cloud::default(), false);
+        let (edge, _) = fake(move |c, t, b| {
+            if !c.starts_with("PUT") {
+                return up(c, t, b);
+            }
+            if b["base_rev"] == json!(i64::MAX) {
+                return (200, json!({"ok":true}));
+            }
+            let mut r = no(409, "conflict");
+            r.1["theirs"] = json!({"rev": i64::MAX, "data": {}});
+            r
+        });
+        let a = play(&dir, &edge, None, Some(merge_objects));
+        for level in ["1", "2"] {
+            a.write_save("progress", level);
+            until("answered", || a.pending_writes() == 0);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_never_gets_through_is_said_and_rests() {
+        let dir = new_dir("slow");
+        let up = partii(Cloud::default(), false);
+        let (edge, seen) = fake(move |c, t, b| {
+            if c.starts_with("PUT") {
+                settle(call_limit().as_millis() as u64 + 200);
+            }
+            up(c, t, b)
+        });
+        let a = play(&dir, &edge, None, None);
+        a.write_save("progress", r#"{"level":9}"#);
+        let mut codes = Vec::new();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !codes.iter().any(|c| c == "too_slow") {
+            assert!(Instant::now() < end, "{codes:?}");
+            codes.extend(a.take_save_error().map(|e| e.code));
+            settle(20);
+        }
+        let tries = count(&seen, "PUT");
+        settle(4000);
+        assert_eq!((count(&seen, "PUT"), a.pending_writes()), (tries, 1));
+        assert!(a.error().unwrap().starts_with("Not saved yet"));
+        assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":9}"#));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_big_save_doesnt_hold_up_the_frame() {
+        let dir = new_dir("frame");
+        let (edge, _) = fake(partii(Cloud::default(), false));
+        let a = play(&dir, &edge, None, None);
+        let many: Vec<String> = (0..180_000).map(|i| i.to_string()).collect();
+        a.write_save("progress", &json!({ "d": many }).to_string());
+        let mut worst = Duration::ZERO;
+        until("saved", || {
+            for _ in 0..10 {
+                let t = Instant::now();
+                let _ = a.error();
+                worst = worst.max(t.elapsed());
+            }
+            a.pending_writes() == 0
+        });
+        assert!(worst < Duration::from_millis(50), "{worst:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whats_kept_is_the_owners_and_not_forever() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = new_dir("private");
+        let saves = dir.join("partii-saves-g");
+        let files = || -> Vec<PathBuf> {
+            let all = std::fs::read_dir(&saves).unwrap().flatten();
+            all.map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "wait" || x == "seen"))
+                .collect()
+        };
+        for player in ["p_sam", "p_ada"] {
+            let a = launch(&dir, OFFLINE, Some(token_for(player)));
+            a.write_save("progress", r#"{"level":1}"#);
+        }
+        assert_eq!(files().len(), 2);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&saves), 0o700);
+        assert!(files().iter().all(|f| mode(f) == 0o600));
+        let age = |days: u64| {
+            for f in files() {
+                let f = std::fs::OpenOptions::new().append(true).open(f).unwrap();
+                let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+                f.set_modified(at).unwrap();
+            }
+        };
+        // Sam plays. After 89 days Ada's is still here, after 91 it's gone, and Sam's isn't.
+        for (days, left) in [(89, 2), (91, 1)] {
+            age(days);
+            drop(launch(&dir, OFFLINE, Some(token_for("p_sam"))));
+            until("tidied", || files().len() == left);
+        }
+        let sam = launch(&dir, OFFLINE, Some(token_for("p_sam")));
+        assert_eq!(sam.read_save("progress").as_deref(), Some(r#"{"level":1}"#));
+        // The 90 days begin when Sam doesn't play here any more.
+        age(60);
+        until("ada", || {
+            drop(launch(&dir, OFFLINE, Some(token_for("p_sam"))));
+            let new = files().iter().all(|f| {
+                let at = std::fs::metadata(f).unwrap().modified().unwrap();
+                at.elapsed().is_ok_and(|e| e < Duration::from_secs(3600))
+            });
+            new
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forget_player_leaves_nothing_of_them() {
+        let dir = new_dir("forget");
+        let (cloud, refused) = (Cloud::default(), Refused::default());
+        let (edge, _) = refusing(cloud.clone(), false, refused.clone());
+        let g = play(&dir, &edge, None, None);
+        g.write_save("progress", r#"{"who":"guest"}"#);
+        until("saved", || g.pending_writes() == 0);
+        drop(g);
+        let a = play(&dir, &edge, Some("pt_sam"), None);
+        a.write_save("progress", r#"{"diary":1}"#);
+        until("saved", || a.pending_writes() == 0);
+        refuse(&refused, 401, "signed_out");
+        a.write_save("notes", r#"{"diary":2}"#);
+        refusal_of(&a);
+        a.unlock_achievement("first");
+        a.forget_player();
+        assert_eq!((a.pending_writes(), a.read_save("progress")), (0, None));
+        // Nothing comes back, whatever was under way.
+        a.write_save("progress", r#"{"diary":3}"#);
+        a.refresh();
+        settle(300);
+        drop(a);
+        settle(100);
+        let mut all = vec![dir.clone()];
+        while let Some(p) = all.pop() {
+            if p.is_dir() {
+                all.extend(std::fs::read_dir(p).unwrap().flatten().map(|e| e.path()));
+            } else {
+                let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+                assert!(
+                    !text.contains("diary") && !text.contains("p_sam"),
+                    "{p:?}: {text}"
+                );
+            }
+        }
+        let g = launch(&dir, OFFLINE, None);
+        assert_eq!(
+            g.read_save("progress").as_deref(),
+            Some(r#"{"who":"guest"}"#)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

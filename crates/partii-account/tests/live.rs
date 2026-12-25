@@ -92,6 +92,8 @@ fn saves_made_offline_arrive_after_a_restart() {
     drop(a);
 
     let a = play("http://127.0.0.1:9");
+    let last: Value = serde_json::from_str(&a.read_save("offline").unwrap()).unwrap();
+    assert_eq!(last, json!({"level":1}), "the last copy, offline");
     a.write_save("offline", r#"{"level":2}"#);
     a.write_save("offline", r#"{"level":3,"x":2.0}"#);
     wait("both kept, as one", || {
@@ -110,6 +112,42 @@ fn saves_made_offline_arrive_after_a_restart() {
     wait("read back", || b.ready());
     let seen: Value = serde_json::from_str(&b.read_save("offline").unwrap()).unwrap();
     assert_eq!((&seen["level"], seen["x"].as_f64()), (&json!(3), Some(2.0)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A new game begun without a connection doesn't replace the player's progress.
+#[test]
+fn saves_begun_offline_replace_nothing() {
+    let (Ok(edge), Ok(key)) = (std::env::var("PARTII_API"), std::env::var("PARTII_KEY")) else {
+        eprintln!("skip: set PARTII_API and PARTII_KEY");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("partii-account-anew-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let play = |edge: &str| {
+        Account::start(AccountConfig {
+            edge: edge.into(),
+            key: Some(key.clone()),
+            game: "account-test".into(),
+            data_dir: dir.clone(),
+            slots: vec!["anew".into()],
+            analytics: false,
+            ..AccountConfig::default()
+        })
+    };
+    let a = play(&edge);
+    wait("signed in", || a.ready());
+    a.write_save("anew", r#"{"level":50}"#);
+    wait("saved", || a.pending_writes() == 0);
+    drop(a);
+    let a = play("http://127.0.0.1:9");
+    a.write_save("anew", r#"{"level":1}"#);
+    drop(a);
+    let a = play(&edge);
+    wait("signed in again", || a.ready());
+    let there: Value = serde_json::from_str(&a.read_save("anew").unwrap()).unwrap();
+    assert_eq!(there, json!({"level":50}));
+    assert_eq!(a.take_save_conflict().unwrap().contents, r#"{"level":1}"#);
     let _ = std::fs::remove_dir_all(dir);
 }
 
