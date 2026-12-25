@@ -27,6 +27,7 @@
 //! - **[`PartiiAccount`]** (feature `account`): guest sign-in, ownership,
 //!   saves, checkout and achievements; new unlocks arrive as
 //!   [`AchievementUnlocked`] messages, and why the player changed as [`PlayerChanged`].
+//!   [`Saves`] names the save slots and how two devices' saves are merged.
 
 use bevy_app::{App, Plugin, PreUpdate};
 use bevy_ecs::prelude::*;
@@ -81,6 +82,78 @@ impl PartiiPlugin {
         self.display_name = display_name.into();
         self
     }
+    /// The game's saves, as the last step: see [`Saves`].
+    #[cfg(feature = "account")]
+    pub fn saves(self, saves: Saves) -> PartiiPluginWithSaves {
+        PartiiPluginWithSaves {
+            plugin: self,
+            saves,
+        }
+    }
+}
+
+/// How the account keeps the game's saves, for [`PartiiPlugin::saves`].
+///
+/// ```no_run
+/// # use bevy_app::App;
+/// use bevy_partii::{account::merge_objects, PartiiPlugin, Saves};
+///
+/// App::new().add_plugins(
+///     PartiiPlugin::new("https://api.partii.games", "pk_mystudio_mygame_...", "mygame")
+///         .account("/path/to/save/folder", "Player")
+///         .saves(
+///             Saves::slots(["progress"])
+///                 .merge(merge_objects)
+///                 .last_write_wins(["settings"]),
+///         ),
+/// );
+/// ```
+///
+/// The game reads and writes them on [`PartiiAccount`]; `examples/saves.rs` is a whole one.
+#[cfg(feature = "account")]
+#[derive(Resource, Clone, Default, Debug)]
+pub struct Saves {
+    slots: Vec<String>,
+    merge: Option<partii_account::Merge>,
+    last_write_wins: Vec<String>,
+}
+
+#[cfg(feature = "account")]
+impl Saves {
+    /// The slots the game reads (`AccountConfig::slots`).
+    pub fn slots<S: Into<String>>(slots: impl IntoIterator<Item = S>) -> Saves {
+        Saves {
+            slots: slots.into_iter().map(Into::into).collect(),
+            ..Saves::default()
+        }
+    }
+    /// Combines a save of this device with another device's (`AccountConfig::merge`).
+    pub fn merge(mut self, merge: partii_account::Merge) -> Saves {
+        self.merge = Some(merge);
+        self
+    }
+    /// Slots where only the newest write counts, such as settings. Never progress
+    /// (`AccountConfig::last_write_wins`).
+    pub fn last_write_wins<S: Into<String>>(mut self, slots: impl IntoIterator<Item = S>) -> Saves {
+        self.last_write_wins = slots.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// [`PartiiPlugin`] with the game's saves set up ([`PartiiPlugin::saves`]).
+#[cfg(feature = "account")]
+#[derive(Clone)]
+pub struct PartiiPluginWithSaves {
+    plugin: PartiiPlugin,
+    saves: Saves,
+}
+
+#[cfg(feature = "account")]
+impl Plugin for PartiiPluginWithSaves {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(self.saves.clone())
+            .add_plugins(self.plugin.clone());
+    }
 }
 
 impl Plugin for PartiiPlugin {
@@ -111,12 +184,17 @@ impl Plugin for PartiiPlugin {
                 .add_message::<PlayerChanged>()
                 .add_systems(PreUpdate, pump_account);
             if let Some(dir) = &self.data_dir {
+                let saves = app.world().get_resource::<Saves>().cloned();
+                let saves = saves.unwrap_or_default();
                 let acct = partii_account::Account::start(partii_account::AccountConfig {
                     edge: self.edge.clone(),
                     key: Some(self.key.clone()),
                     game: self.game.clone(),
                     data_dir: dir.clone(),
                     display_name: self.display_name.clone(),
+                    slots: saves.slots,
+                    merge: saves.merge,
+                    last_write_wins: saves.last_write_wins,
                     ..Default::default()
                 });
                 app.insert_resource(PartiiAccount(acct));

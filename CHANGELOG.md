@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 (not published yet)
+
+`bevy_partii` only.
+
+- `bevy_partii`: **the plugin sets up saves.** `PartiiPlugin::new(…).account(…).saves(Saves::slots([…]).merge(…).last_write_wins([…]))`, as the last step, sets `slots`, `merge` and `last_write_wins` of the account. New example: `cargo run -p bevy_partii --example saves`.
+
 ## 0.4.0 (not published yet)
 
 **Before you update, look at three things in your game:**

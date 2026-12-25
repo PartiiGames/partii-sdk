@@ -9,8 +9,16 @@ App::new()
     .run();
 ```
 
+Cloud saves: name the slots, and how two devices' saves become one. [`examples/saves.rs`](examples/saves.rs) reads and writes them.
+
+```rust
+PartiiPlugin::new("https://api.partii.games", "pk_...", "mygame")
+    .account(save_folder, "Player")
+    .saves(Saves::slots(["progress"]).merge(merge_progress).last_write_wins(["settings"]))
+```
+
 | bevy_partii | Bevy |
 |---|---|
-| 0.1 | 0.20 |
+| 0.1 to 0.4 | 0.20 |
 
 License: MIT OR Apache-2.0.
