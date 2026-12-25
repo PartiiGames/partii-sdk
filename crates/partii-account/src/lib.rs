@@ -892,9 +892,14 @@ impl Account {
         let one = store.locked(saves::GAME_WAIT);
         let (kept, damaged) = store.load();
         let me = match &cfg.player_token {
-            // (An older token than the last sign-in may be of a guest who is that account now.)
+            // (A token from before the last sign-in, or a file from the middle of it, may name a guest
+            // who is that account now.)
             Some(token) => token_player(token).map(|id| store.became(id)),
-            None => Some(store.guest().unwrap_or_else(|| DEVICE.into())),
+            None => Some(
+                store
+                    .guest()
+                    .map_or_else(|| DEVICE.into(), |id| store.became(id)),
+            ),
         };
         let (wake, woken) = channel::<()>();
         {
@@ -6341,5 +6346,44 @@ mod tests {
             assert_eq!(keys_of(&w, "bob"), Vec::<String>::new());
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// The power goes when the files say who the guest became, and not yet whose the device is.
+    #[test]
+    fn an_offline_start_after_the_power_went_at_a_sign_in_is_the_accounts() {
+        let w = Shared::default();
+        let (edge, _) = world(&w);
+        let dir = new_dir("gf-power");
+        let a = play(&dir, &edge, None, None);
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        let between = std::cell::Cell::new(0);
+        let sign = || {
+            sign_in(&a, "ada");
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        };
+        power_goes(&dir, &w, sign, |dir, w, n| {
+            let store = Store::new(dir.join("partii-saves-g"), dir.join("none"));
+            let guest = store.guest().unwrap();
+            if store.became(guest.clone()) == guest {
+                return;
+            }
+            between.set(between.get() + 1);
+            let a = launch_with(dir, OFFLINE, None);
+            a.write_save("progress", r#"{"level":2}"#);
+            a.unlock_achievement("first");
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            assert_eq!((a.files_of("p_ada"), a.files_of("p_guest1")), (1, 0), "{n}");
+            drop(a);
+            w.lock().unwrap().device = Some("bob".into());
+            let (edge, _) = world(w);
+            drop(play(dir, &edge, None, None));
+            assert_eq!(keys_of(w, "bob"), Vec::<String>::new(), "{n}");
+            w.lock().unwrap().device = None;
+            sign_in(&play(dir, &edge, None, None), "ada");
+            assert_eq!(cloud_of(w, "p_ada/progress"), Some(json!({"level":2})));
+            assert!(cloud_of(w, "p_ada/unlock/first").is_some());
+        });
+        assert!(between.get() > 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

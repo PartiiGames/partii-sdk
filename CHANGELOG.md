@@ -4,6 +4,8 @@
 
 `partii-account`. No game has to change anything to update.
 
+What a game saves offline right after a sign-in now always goes to the account that signed in.
+
 - `partii-account`: after a guest signs in to an account, an offline start plays as that account at once: its saves are there, and what the game saves and unlocks is the account's. Also when the game still has the guest's token from before.
 
 ## 0.4.2 (2026-12-25)
