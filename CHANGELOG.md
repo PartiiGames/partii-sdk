@@ -17,6 +17,7 @@
   - `watch_purchase` and `buy` stop asking, instead of going on to their end.
 - `partii-account`: **a start after a sign-out.** A game that starts without a token, on a device that was signed out of its account meanwhile, plays as a new guest. `take_player_change` says `SignInEnded` at that start, and what the account saved and unlocked waits for the account.
   - A guest's still go along when they join an account, and when Partii says that the new guest takes the old one's place (it was away too long). After a guest was deleted they don't.
+  - The same in the middle of a game: a guest who joined an account on another device goes along when they sign in to that account here.
 - `partii-account`: signing in after a sign-out makes this device the account's again, so the next start needs no sign-in.
 - `partii-account`: `SaveConflict::written_at`: when the game wrote the save that lost, by this device's clock.
 - `partii-account`: the docs of `write_save` say what `true` means: the kit has it. `save_waits` says whether Partii does.

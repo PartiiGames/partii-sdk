@@ -457,6 +457,15 @@ impl State {
                 Kind::Wait
             };
             self.mark(before, &k.slot, kind);
+            // The game stopped halfway through this last time: it's here twice.
+            let twice = |x: &KeptSave| k.id != 0 && (x.id == k.id || x.knows.contains(&k.id));
+            if self
+                .kept
+                .iter()
+                .any(|x| x.player == me && x.slot == k.slot && twice(x))
+            {
+                continue;
+            }
             k.player = me.clone();
             // The revision was the last player's.
             k.base = 0;
@@ -894,7 +903,7 @@ pub(crate) fn send_new(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot:
 // ---- on disk
 
 /// Longest wait for another process of the game, on the disk's own thread.
-const DISK_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const DISK_WAIT: Duration = Duration::from_secs(2);
 
 /// And on the game's.
 pub(crate) const GAME_WAIT: Duration = Duration::from_millis(200);
@@ -932,6 +941,12 @@ fn private(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     o
 }
 
+/// The device may lose power right here: before and after each change of a file.
+#[cfg(not(test))]
+fn power(_: &Path) {}
+#[cfg(test)]
+use crate::tests::power;
+
 /// Whole or not at all, also when the power goes: written beside it, on the disk, then moved.
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension(format!("tmp{:x}", new_id()));
@@ -940,7 +955,9 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
         let mut f = private(o.write(true).create(true).truncate(true)).open(&new)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        power(path);
         std::fs::rename(&new, path)?;
+        power(path);
         #[cfg(unix)]
         if let Some(dir) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
             let _ = dir.sync_all();
@@ -968,6 +985,7 @@ const GONE: &str = "gone\n";
 
 /// Remove a file, or at least what's in it, also on a full disk (it needs no new space).
 fn remove(path: &Path) {
+    power(path);
     if std::fs::remove_file(path).is_err() && path.exists() {
         let f = std::fs::OpenOptions::new().write(true).open(path);
         let _ = f.and_then(|mut f| {
@@ -975,6 +993,7 @@ fn remove(path: &Path) {
             f.sync_all()
         });
     }
+    power(path);
 }
 
 impl Store {
@@ -1158,20 +1177,53 @@ impl Store {
     /// (A list that can't be read may have had them on it.)
     pub(crate) fn is_apart(&self, id: &str) -> bool {
         match Store::read(&self.dir.join("apart")) {
-            Ok(text) if text.starts_with(GONE) => false,
             Ok(text) => checked(&text).is_none_or(|all| all.lines().any(|a| a == id)),
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         }
     }
 
-    pub(crate) fn set_apart(&self, id: &str) {
-        if self.is_apart(id) {
-            return;
-        }
+    /// Is there a list of who is apart? Older versions made none.
+    pub(crate) fn lists_apart(&self) -> bool {
+        let text = Store::read(&self.dir.join("apart")).unwrap_or_default();
+        checked(&text).is_some()
+    }
+
+    /// These are apart from here on, and these aren't. Without a list, or with a damaged one,
+    /// everyone who left something here is.
+    pub(crate) fn set_apart(&self, apart: &[&str], fine: &[&str]) {
         let _one = self.locked(GAME_WAIT);
-        let mut all = self.names("apart");
-        all.push(id.to_string());
-        self.set_names("apart", &all);
+        self.change_apart(apart, fine);
+    }
+
+    fn change_apart(&self, apart: &[&str], fine: &[&str]) {
+        let path = self.dir.join("apart");
+        let text = Store::read(&path).unwrap_or_default();
+        let there: Option<Vec<String>> =
+            checked(&text).map(|all| all.lines().map(str::to_string).collect());
+        let mut all = there.clone().unwrap_or_else(|| self.everyone(&text));
+        all.extend(apart.iter().map(|id| id.to_string()));
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|id| !fine.contains(&id.as_str()) && seen.insert(id.clone()));
+        if there.as_ref() != Some(&all) {
+            // (On a full disk the older list stays: better than none.)
+            let _ = replace(&path, &with_sum(&all.join("\n")));
+        }
+    }
+
+    /// Everyone the files here name, and what's left of a damaged list.
+    fn everyone(&self, damaged: &str) -> Vec<String> {
+        let mut all: Vec<String> = self.guest().into_iter().chain(self.account()).collect();
+        for kind in [Kind::Wait, Kind::Conflict] {
+            for (path, ..) in self.files(kind.ext()) {
+                let text = Store::read(&path).unwrap_or_default();
+                let k = checked(&text).and_then(|t| serde_json::from_str::<KeptSave>(t).ok());
+                all.extend(k.map(|k| k.player));
+            }
+        }
+        all.extend(self.queue().into_iter().filter_map(|a| a.player));
+        let left = damaged.lines().filter(|l| l.starts_with("p_"));
+        all.extend(left.map(str::to_string));
+        all
     }
 
     fn names(&self, file: &str) -> Vec<String> {
@@ -1217,6 +1269,7 @@ impl Store {
         if !q.is_empty() {
             return replace(&self.queue, &serde_json::to_string(q)?);
         }
+        power(&self.queue);
         match std::fs::remove_file(&self.queue) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -1294,16 +1347,14 @@ impl Store {
         if self.account().as_deref() == Some(player) {
             remove(&self.dir.join("account"));
         }
-        let mut apart = self.names("apart");
-        if apart.iter().any(|id| id == player) {
-            apart.retain(|id| id != player);
-            self.set_names("apart", &apart);
-        }
         let theirs = format!("{:016x}-", hash_of(player.as_bytes()));
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             if e.file_name().to_string_lossy().starts_with(&theirs) {
                 remove(&e.path());
             }
+        }
+        if self.dir.join("apart").exists() {
+            self.change_apart(&[], &[player]);
         }
     }
 
@@ -1367,11 +1418,15 @@ impl Store {
             }
         }
         let Some(now) = now else {
+            let mut s = lock(st);
+            if !s.dirty.is_empty() {
+                // What takes its place may be among what changed just now: that goes first.
+                s.dirty.insert(key.clone());
+                return Ok(());
+            }
+            drop(s);
             if there.is_none() {
-                match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => remove(&path),
-                    _ => {}
-                }
+                remove(&path);
                 ours.remove(key);
             }
             return Ok(());
@@ -1427,7 +1482,7 @@ impl Store {
     }
 }
 
-fn with_sum(body: &str) -> String {
+pub(crate) fn with_sum(body: &str) -> String {
     format!("{:016x}\n{body}", hash_of(body.as_bytes()))
 }
 
@@ -1467,12 +1522,25 @@ pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: 
         };
         todo.extend(std::mem::take(&mut failed));
         // What's written goes first, what's removed last: the one that lost stays until the save
-        // that takes its place is there.
+        // that takes its place is there, and so does what goes to another player.
         let mut todo = Vec::from_iter(todo);
-        todo.sort_by_key(|(.., kind)| *kind == Kind::Conflict);
+        {
+            let s = lock(st);
+            let there = |(player, slot, kind): &Key| {
+                let conflict = *kind == Kind::Conflict;
+                let is =
+                    |k: &KeptSave| k.conflict == conflict && k.player == *player && k.slot == *slot;
+                *kind == Kind::Seen || s.kept.iter().any(is)
+            };
+            todo.sort_by_cached_key(|key| (!there(key), key.2 == Kind::Conflict));
+        }
         for key in todo {
-            let waits = (key.0.clone(), key.1.clone(), Kind::Wait);
-            if key.2 == Kind::Conflict && failed.contains(&waits) {
+            let waits = failed.iter().any(|f| {
+                f.1 == key.1
+                    && f.2 != Kind::Seen
+                    && (f.0 != key.0 || key.2 == Kind::Conflict && f.2 == Kind::Wait)
+            });
+            if waits && key.2 != Kind::Seen {
                 failed.push(key);
                 continue;
             }
@@ -1498,9 +1566,12 @@ pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: 
         if unlocks {
             match store.put_queue(st) {
                 Ok(()) => unlocks = false,
-                Err(e) => log_once(&format!(
-                    "partii: the achievements that wait can't be kept on this device: {e}"
-                )),
+                Err(e) => {
+                    lock(st).unlocks_dirty = true;
+                    log_once(&format!(
+                        "partii: the achievements that wait can't be kept on this device: {e}"
+                    ))
+                }
             }
         }
         lock(st).writing = false;

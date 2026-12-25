@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use partii_client::Client;
 use serde_json::{json, Value};
 
+use crate::saves::Store;
 use crate::{call, lock, why_ended, Reply, State};
 
 pub(crate) const SIGNED_OUT: &str = "You've been signed out. Sign in again to keep your progress.";
@@ -202,28 +203,133 @@ pub(crate) fn ask_again(c: &Client, st: &Mutex<State>) {
     }
 }
 
-/// Who signs in: the client to do it with, and the player whose token goes along (None: nobody the
-/// game knows). After a sign-out that's a guest made for this device and never played, if there is
-/// one, so the device goes along to the account. A guest somebody played as here stays out of it.
-pub(crate) fn to_sign_in(c: &Client, st: &Mutex<State>) -> (Client, Option<String>) {
-    if let Ok(now) = live(c, st) {
-        return (now, lock(st).player_id.clone());
+/// Who signs in: the player of the game until then, and what's known of them.
+#[derive(Default)]
+pub(crate) struct Before {
+    player: Option<String>,
+    /// Their session wasn't over when the sign-in began.
+    live: bool,
+    /// Partii has said already that they are who signs in now (the buy sheet).
+    sure: bool,
+    /// They are gone, and this device, which was theirs, is this account's.
+    joined: Option<String>,
+    /// This device was theirs.
+    device: bool,
+    /// A guest made for this device goes along, whom nobody played as.
+    fresh: bool,
+}
+
+impl Before {
+    /// The game's player, whose session is live.
+    pub(crate) fn live(player: Option<String>) -> Before {
+        Before {
+            player,
+            live: true,
+            ..Before::default()
+        }
     }
-    let (spare, guest) = {
+
+    pub(crate) fn sure(player: Option<String>) -> Before {
+        Before {
+            sure: true,
+            ..Before::live(player)
+        }
+    }
+
+    /// Has the player who plays until now become the one `v` signs in? Partii names them; an older
+    /// one only says that somebody merged.
+    pub(crate) fn along(&self, v: &Value, st: &Mutex<State>) -> bool {
+        // Someone else may play by now: then it isn't they who merged.
+        if self.player.is_none() || self.player != lock(st).player_id {
+            return false;
+        }
+        let named = match v.get("merged_from") {
+            Some(from) => from.as_str() == self.player.as_deref(),
+            None => self.live && v["merged"] == true,
+        };
+        let joined = self.joined.as_deref();
+        self.sure || named || joined.is_some_and(|account| v["player"]["id"] == account)
+    }
+
+    /// Is this device alone the player's from here on? `was`: it was the last one's.
+    pub(crate) fn devices(&self, v: &Value, along: bool, was: bool) -> bool {
+        if self.fresh {
+            return v["merged"] == true;
+        }
+        if self.live {
+            let same = v["player"]["id"].as_str() == self.player.as_deref();
+            return was && (along || same);
+        }
+        along && self.device
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+}
+
+/// The client to sign in with. A live session goes along, so a guest joins the account. So does a
+/// guest's that is over: Partii says whether they joined this account elsewhere meanwhile. After a
+/// sign-out it's a guest made for this device whom nobody played as, if there is one, so the device
+/// goes along to the account. `page`: signing in on a web page, whose answer doesn't name a guest who
+/// is gone; then this device says which account they joined.
+pub(crate) fn to_sign_in(
+    c: &Client,
+    st: &Mutex<State>,
+    store: &Store,
+    page: bool,
+) -> (Client, Before) {
+    let player = lock(st).player_id.clone();
+    let answer = match live(c, st) {
+        Ok(now) => return (now, Before::live(player)),
+        Err(answer) => answer,
+    };
+    let (guest, asks, spare) = {
         let s = lock(st);
-        (s.spare_guest.clone(), s.device_guest.clone())
+        let guest = s.is_guest() == Some(true);
+        (guest, s.device_guest.clone(), s.spare_guest.clone())
     };
-    let mut c = Client {
-        player_token: None,
-        ..c.clone()
+    let gone = guest && is_gone(&answer);
+    if let (Some(id), false) = (&player, gone) {
+        // Signed out: whoever signs in is them again or somebody else, unless Partii says so.
+        store.set_apart(&[id], &[]);
+    }
+    let device = player.is_some() && store.guest() == player;
+    let mut before = Before {
+        device,
+        player,
+        ..Before::default()
     };
-    let spare = spare.or_else(|| {
-        let v = call(&c, "playersGuest", &[], guest).body;
-        crate::token_of(&v).filter(|_| v["created"] == true)
-    });
-    lock(st).spare_guest = spare.clone();
-    c.player_token = spare;
-    (c, None)
+    if gone && !page {
+        return (c.clone(), before);
+    }
+    let mut c = c.clone();
+    let mut fresh = spare;
+    if fresh.is_none() {
+        let nobody = Client {
+            player_token: None,
+            ..c.clone()
+        };
+        let v = call(&nobody, "playersGuest", &[], asks).body;
+        if v["created"] == true {
+            fresh = crate::token_of(&v);
+        } else if gone && device && crate::has_account(&v) {
+            let apart = before.player.as_deref().is_none_or(|id| store.is_apart(id));
+            let account = v["player"]["id"].as_str().filter(|_| !apart);
+            before.joined = account.map(str::to_string);
+        }
+    }
+    lock(st).spare_guest = fresh.clone();
+    before.fresh = fresh.is_some();
+    if fresh.is_some() || !guest {
+        c.player_token = fresh;
+    }
+    (c, before)
+}
+
+/// The player is gone: deleted, swept, or part of an account now.
+pub(crate) fn is_gone(answer: &Value) -> bool {
+    answer["error"]["reason"] == "player_gone"
 }
 
 /// What playersGuest is asked with.
