@@ -2,7 +2,7 @@
 
 ## 0.4.3 (2026-12-25)
 
-**If players of your game sign in, update to this version.** What a game saves offline right after a sign-in now always goes to the account that signed in.
+**If players of your game sign in, update to this version.** What a game saves offline right after a sign-in now goes to the account that signed in.
 
 `partii-account` and `bevy_partii`. No game has to change anything to update.
 
