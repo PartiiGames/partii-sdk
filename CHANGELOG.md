@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (not published yet)
+## 0.4.0 (2026-12-25)
 
 **Before you update, look at three things in your game:**
 
@@ -39,7 +39,7 @@ It compiles as it is, unless you write out every field of `AccountConfig` (add `
   - A save is dropped only when Partii itself says that it can never be stored (over 2 MB, a bad slot name, a slot only the game's server writes); `take_save_error` says why. Any other answer may come from something on the way, and the save waits.
   - One that ran out of time six times in a row is too much for the connection: `take_save_error` says "too_slow", and it's sent again at the next start, sign-in or `refresh`, not by itself all the time.
 - `partii-account`: **the last copy of each save Partii had is on the device**, so `read_save` works without a connection. It gives the save that still waits, if there is one; the new `save_waits` says that it isn't on Partii yet.
-- `partii-account`: **two devices.** A save keeps the revision whose content the game was given. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays and `take_save_conflict` gives you this device's. It's kept until the game writes the slot again or calls the new `save_conflict_done`. Written again as it is, it goes over the other one: that's the player's choice. (A save that never had to wait, made from what the game read, still goes over a newer one of another device when there's no merge, as before: set one.)
+- `partii-account`: **two devices.** A save keeps the revision whose content the game was given. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays and `take_save_conflict` gives you this device's. It's kept until the game writes the slot again or calls the new `save_conflict_done`. Don't autosave the slot while you ask the player which one to keep: that write counts as the answer. Written again as it is, it goes over the other one: that's the player's choice. (A save that never had to wait, made from what the game read, still goes over a newer one of another device when there's no merge, as before: set one.)
 - `partii-account`: **the files on the device.** One file per player and slot, whole or not at all, that only the user of the device can read. Two running copies of a game don't take each other's away. If the disk is full, `take_save_error` says "not_kept" while the save is only in memory. A damaged one is put aside and costs that one save: "damaged".
 - `partii-account`: saves of someone who hasn't played on the device for 90 days are removed from it (after a second look a week later, in case the clock was wrong). New: `forget_player` removes what the device keeps of the player at once, for a sign-out on a device that others use.
 - `partii-account`: a slot that isn't in `AccountConfig::slots` is fetched after its first `read_save`; `take_save_changed` names it when something is there.

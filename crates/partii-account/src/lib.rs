@@ -1458,6 +1458,8 @@ impl Account {
     /// meanwhile, `AccountConfig::merge` combines both. Without one this write goes over theirs if
     /// it was made from what the game read; if it had to wait, or the game never read the slot,
     /// theirs stays and `take_save_conflict` has this one.
+    /// While you ask the player which of the two to keep, don't autosave the slot: that write counts
+    /// as the answer.
     ///
     /// So read a slot first (`read_save` has an example). One the game only ever writes, like its
     /// settings, goes into `AccountConfig::last_write_wins`; else its saves stop being stored as soon

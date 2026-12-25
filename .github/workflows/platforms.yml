@@ -2,7 +2,7 @@
 name: platforms
 on:
   push:
-    branches: [main, keep-refused-writes]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
