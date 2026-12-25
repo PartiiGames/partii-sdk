@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `partii-account`: **a save or achievement refused because of who's signed in is kept.** When Partii answered 401 or 403 (the player signed out or was banned in the middle of a game), the write was dropped: `pending_writes` went to 0 and `error` said nothing. Now it waits on this device.
+  - `pending_writes` counts it, and `error` says why in words to show ("Not saved yet: you're signed out. Sign in again and it will be saved."). `take_save_error` reports it once, as before.
+  - It's sent when the same player is signed in again, in this run or a later one, and never as another player or the device's guest. A guest who joins an account takes theirs along. It isn't asked again by itself: only at a sign-in, at `refresh`, and after another write is stored.
+  - A newer write of the slot takes its place. If another device saved meanwhile, your `merge` combines both; without one the newer of the two stays.
+  - A write queued before another player signed in (`player_changed`) waits for its own player too.
+  - What can never be stored (too large, a bad slot name, a slot only the game's server writes) is dropped, and `take_save_error` says why. New: `take_achievement_error`, for an achievement the game doesn't have.
+  - A game that waits for `pending_writes() == 0` before it quits needs a time limit, as the docs always said: it stays above 0 while the saves are refused.
+  - An achievement refused because of too many requests (429) stays queued.
+
 ## 0.3.0 (not published yet)
 
 Every SDK crate moves to 0.3.0, `partii-account` included (it also has everything in its 0.2.2, below), as is the TLS fix of `partii-net` 0.2.2. A minor bump because of `partii-net`:
