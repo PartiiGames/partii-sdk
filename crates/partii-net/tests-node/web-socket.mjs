@@ -8,21 +8,47 @@
 //      welcome) goes with no conn; the welcome's conn is kept for every reconnect and `conn()`;
 //   5. an edge from before minting (the probe answers 400): the engine switches to a conn of its
 //      own and connects with it at once.
-// Run by scripts/node-web-test.sh (builds the wasm with wasm-bindgen --target nodejs).
+//   6. the same with a page's `window` and without one (Node, a worker): one timer, freed on close();
+//   7. message kinds and frames this engine doesn't know change nothing.
+// Run by scripts/node-web-test.sh (builds the wasm with wasm-bindgen --target nodejs), once plain and
+// once with --page. An engine games have already (a folder with partii_engine.js and its wasm) can be tried too:
+//   node web-socket.mjs <folder> --page --only "doesn't know"
 
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 
 const pkg = process.argv[2];
-if (!pkg) throw new Error("usage: node web-socket.mjs <wasm-bindgen nodejs out dir>");
+if (!pkg) throw new Error("usage: node web-socket.mjs <wasm-bindgen nodejs out dir> [--page]");
 
-// The driver asks for a `window` (setInterval, fetch): Node's globals stand in for it.
-globalThis.Window = class Window {
-  static [Symbol.hasInstance]() {
-    return true;
-  }
-};
-globalThis.window = globalThis;
+// --page: as in a browser's page, where the global object is a `window` and a timer's id is a number.
+const page = process.argv.includes("--page");
+const timers = { set: [], cleared: [] };
+{
+  const { setInterval: set, clearInterval: clear } = globalThis;
+  const ids = new Map();
+  let last = 0;
+  globalThis.setInterval = (f, ms, ...rest) => {
+    const t = set(f, ms, ...rest);
+    const id = page ? ++last : t;
+    ids.set(id, t);
+    timers.set.push({ id, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    timers.cleared.push(id);
+    clear(ids.get(id) ?? id);
+  };
+}
+if (page) {
+  globalThis.Window = class Window {
+    static [Symbol.hasInstance](x) {
+      return x === globalThis;
+    }
+  };
+  globalThis.window = globalThis;
+}
 
 /** The sockets the engine made, in order, and what it did with them. */
 const sockets = [];
@@ -76,12 +102,17 @@ let probeStatus = 426;
 const probes = [];
 globalThis.fetch = async (url, init) => {
   const method = init?.method ?? "GET";
-  probes.push({ url: String(url), method, at: Date.now() });
+  probes.push({ url: String(url), method, keepalive: init?.keepalive, at: Date.now() });
   return new Response(null, { status: method === "GET" ? probeStatus : 200 });
 };
 
-const require = createRequire(import.meta.url);
-const { WebEngine } = require(`${pkg}/partii_net.js`);
+async function load() {
+  if (!existsSync(`${pkg}/partii_engine.js`)) return createRequire(import.meta.url)(`${pkg}/partii_net.js`);
+  const built = await import(resolve(pkg, "partii_engine.js"));
+  built.initSync({ module: readFileSync(`${pkg}/partii_engine_bg.wasm`) });
+  return built;
+}
+const { WebEngine } = await load();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (f, ms, what) => {
   const t0 = Date.now();
@@ -92,8 +123,50 @@ const until = async (f, ms, what) => {
 };
 const welcome = JSON.stringify({ t: "welcome", resumed: false, relay: "ws", ice_servers: [], server_time: Date.now() });
 
+/** Joins a room where member 1 hosts and this engine is 2; gives the socket. */
+async function enter(e) {
+  await until(() => sockets.at(-1)?.sent.length > 0, 1000, "hello");
+  const s = sockets.at(-1);
+  s.fireText(JSON.stringify({ ...JSON.parse(welcome), leave_ack: true, conn: "c".repeat(64) }));
+  const id = e.join("ABCDE", "game", "Ben", "{}");
+  await until(() => s.sent.some((m) => typeof m === "string" && m.includes('"join"')), 1000, "join");
+  const member = (mid) => ({ mid, kind: "game", name: `P${mid}`, meta: {}, status: "active" });
+  s.fireText(JSON.stringify({ t: "ok", id, room: { code: "ABCDE", game: "g", host: 1, you: 2, joinable: true, max_members: 8, meta: {}, members: [member(1), member(2)] } }));
+  await until(() => JSON.parse(e.poll()).some((x) => x.ev === "joined"), 1000, "joined");
+  return s;
+}
+
+/** Everything of a kind the engine can't know: no event, nothing sent, no new socket, and what it knows still works. */
+async function unknownKinds(e, s) {
+  await sleep(50);
+  e.poll();
+  const said = () => s.sent.filter((m) => typeof m !== "string" || (m !== "ping" && !m.includes("net_stats"))).length;
+  const before = said();
+  const count = sockets.length;
+  const bytes = (...b) => s.onmessage?.({ data: new Uint8Array(b).buffer });
+  s.fireText(JSON.stringify({ t: "host_changed", code: "ABCDE", from: 1, to: 2, reason: "left", epoch: 2, reclaim: "x", room: { code: "ABCDE", host: 2, you: 2, members: [] } }));
+  s.fireText(JSON.stringify({ t: "a_kind_of_tomorrow", mid: 1, room: null }));
+  s.fireText(JSON.stringify({ v: 9 }));
+  s.fireText("neither JSON nor pong");
+  s.fireText(JSON.stringify({ t: "signal", from: 1, data: { pc: "tomorrow", what: 1 } }));
+  s.fireText(JSON.stringify({ t: "signal", from: 1, data: "text" }));
+  bytes(0x7f, 0, 1, 1, 2, 3); // a frame of an unknown kind
+  bytes(0x01); // too short
+  await sleep(150);
+  assert.deepEqual(JSON.parse(e.poll()), [], "no event");
+  assert.equal(said(), before, "nothing sent");
+  assert.equal(sockets.length, count, "the same socket");
+  assert.ok(e.online(), "still online");
+  s.fireText(JSON.stringify({ t: "member_joined", member: { mid: 3, kind: "game", name: "Cleo", meta: {}, status: "active", field_of_tomorrow: 1 } }));
+  await until(() => JSON.parse(e.poll()).some((x) => x.ev === "member_joined" && x.member.mid === 3), 1000, "the next known kind");
+}
+
 let failed = 0;
+const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1] : "";
+let ran = 0;
 async function test(name, f) {
+  if (!name.includes(only)) return;
+  ran++;
   sockets.length = 0;
   try {
     await f();
@@ -213,4 +286,48 @@ await test("a failed no-conn connect on an edge that mints (probe 426) keeps bac
   e.close();
 });
 
-process.exit(failed ? 1 : 0);
+await test("one timer, and close() frees it", async () => {
+  timers.set.length = timers.cleared.length = 0;
+  script = ["open"];
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", no_webrtc: true }));
+  await until(() => sockets[0]?.sent.length > 0, 1000, "hello");
+  assert.equal(timers.set.length, 1);
+  assert.ok(timers.set[0].ms > 0);
+  assert.deepEqual(timers.cleared, []);
+  e.close();
+  assert.deepEqual(timers.cleared, [timers.set[0].id]);
+});
+
+await test("a leave the socket can't carry goes out as a POST that outlives the page", async () => {
+  probes.length = 0;
+  script = ["open", "error-only"];
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", no_webrtc: true }));
+  await enter(e);
+  const left = await e.leave(); // nobody answers it on the socket
+  assert.equal(left, true);
+  const posts = probes.filter((p) => p.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "https://edge.invalid/v1/leave");
+  assert.equal(posts[0].keepalive, true);
+  e.close();
+});
+
+await test("kinds this engine doesn't know change nothing", async () => {
+  script = ["open"];
+  // Engines before 0.3.0 need a conn (the oldest a client name too), and have no close().
+  const e = new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk", conn: "ownownownownownownownown", client: "test", no_webrtc: true }));
+  const s = await enter(e);
+  await unknownKinds(e, s);
+  e.close?.();
+});
+
+await test("no WebSocket at all is an error at once, not an engine that never connects", async () => {
+  delete globalThis.WebSocket;
+  try {
+    assert.throws(() => new WebEngine(JSON.stringify({ edge: "https://edge.invalid", key: "pk" })), /no WebSocket/);
+  } finally {
+    globalThis.WebSocket = FakeWebSocket;
+  }
+});
+
+process.exit(failed || !ran ? 1 : 0);

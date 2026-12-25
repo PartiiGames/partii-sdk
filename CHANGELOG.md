@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `partii-net` (web): **the engine starts without a page.** `new WebEngine(...)` works in Node 22 or later, so rooms can be tested without a browser, and in a worker. It used to say "no window". Nothing changes in a browser's page.
+  - Without any `WebSocket` (Node before 22) it says "no WebSocket here" at once.
+
 ## 0.4.3 (2026-12-25)
 
 **If players of your game sign in, update to this version.** What a game saves offline right after a sign-in now goes to the account that signed in.

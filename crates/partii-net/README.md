@@ -53,6 +53,6 @@ engine.create_with("mygame", "game", "Host", meta, json!({"max_members": 8, "top
 - **Host migration.** partii's edge doesn't migrate hosts: when the host leaves, the room closes (`RoomClosed { reason: "host_left" }`, or `"host_lost"` while it may reclaim the code). Should a room ever name a new host (`room_updated` with another `host`), the star rebuilds around it: the new host links to everyone, the others to it only.
 - `engine.stats()["topology"]` says which one an engine follows; `Core::topology()` / `Core::linked(mid)` too.
 
-Native builds use tokio; `wasm32` builds use the browser's WebSocket and WebRTC.
+Native builds use tokio; `wasm32` builds use the browser's WebSocket and WebRTC. The web engine also starts where there is no page: in Node 22 or later (for tests) and in a worker. Without WebRTC there, Partii's relay carries play. In Node, call `engine.close()` at the end, or its timer keeps the process alive.
 
 License: MIT OR Apache-2.0.

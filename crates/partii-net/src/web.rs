@@ -21,6 +21,21 @@ use web_sys::{
     RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, WebSocket,
 };
 
+// The global object's own timer and fetch, by name: in a page they are the `window`'s, and Node and
+// workers, which have no `window`, have them too.
+#[wasm_bindgen]
+extern "C" {
+    /// A page gives a number, Node an object: it only goes back to `clear_interval`.
+    #[wasm_bindgen(catch, js_name = setInterval)]
+    fn set_interval(f: &js_sys::Function, ms: i32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = clearInterval)]
+    fn clear_interval(id: &JsValue) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = fetch)]
+    fn fetch(url: &str) -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(catch, js_name = fetch)]
+    fn fetch_with(url: &str, init: &web_sys::RequestInit) -> Result<js_sys::Promise, JsValue>;
+}
+
 /// A JS event handler this engine set. Kept (never `forget()`), so that once
 /// its object is let go (`drop_pc`, `drop_socket`) the handler is detached
 /// and freed, and with it everything it captured: a forgotten handler that
@@ -64,7 +79,7 @@ struct Inner {
     pcs: HashMap<(u16, PathId), Pc>,
     events: Vec<Event>,
     /// The tick interval (handle and callback) until `close`.
-    tick: Option<(i32, Closure<dyn FnMut()>)>,
+    tick: Option<(JsValue, Closure<dyn FnMut()>)>,
     /// `close` was called: nothing more is done.
     closed: bool,
     /// Promises from `leave_wait` (resolved with whether the edge has the
@@ -171,16 +186,15 @@ fn settle_leave(sh: &Shared) {
 /// (it outlives a closing page) and a string body (`text/plain`: no CORS
 /// preflight). The outcome goes to the core.
 fn post_leave(sh: &Shared, url: String, body: String) {
-    let Some(win) = web_sys::window() else {
-        sh.borrow_mut().core.on_leave_posted(false);
-        return;
-    };
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
     init.set_body(&JsValue::from_str(&body));
     // web-sys has no setter for it; RequestInit is a plain dictionary.
     let _ = Reflect::set(&init, &"keepalive".into(), &JsValue::TRUE);
-    let p = win.fetch_with_str_and_init(&url, &init);
+    let Ok(p) = fetch_with(&url, &init) else {
+        sh.borrow_mut().core.on_leave_posted(false);
+        return;
+    };
     let s = sh.clone();
     spawn_local(async move {
         let ok = match JsFuture::from(p).await {
@@ -244,10 +258,9 @@ fn socket_down(sh: &Shared, code: Option<u16>) {
 /// a conn of its own and reconnects at once. Anything else (426 from an
 /// edge that mints, no answer while offline) leaves the usual backoff.
 fn probe_mint(sh: &Shared) {
-    let Some(win) = web_sys::window() else { return };
     let url = sh.borrow().core.mint_probe_url();
+    let Ok(p) = fetch(&url) else { return };
     sh.borrow_mut().probing = true;
-    let p = win.fetch_with_str(&url);
     let s = sh.clone();
     spawn_local(async move {
         let status = match JsFuture::from(p).await {
@@ -787,13 +800,8 @@ impl Engine {
             s.borrow_mut().core.tick(now());
             perform(&s);
         });
-        if let Some(win) = web_sys::window() {
-            if let Ok(id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
-                tick.as_ref().unchecked_ref(),
-                TICK_MS as i32,
-            ) {
-                sh.borrow_mut().tick = Some((id, tick));
-            }
+        if let Ok(id) = set_interval(tick.as_ref().unchecked_ref(), TICK_MS as i32) {
+            sh.borrow_mut().tick = Some((id, tick));
         }
         Engine { sh }
     }
@@ -818,8 +826,8 @@ impl Engine {
         for f in waiters {
             let _ = f.call1(&JsValue::NULL, &JsValue::FALSE);
         }
-        if let (Some((id, _)), Some(win)) = (&tick, web_sys::window()) {
-            win.clear_interval_with_handle(*id);
+        if let Some((id, _)) = &tick {
+            let _ = clear_interval(id);
         }
         // The callback held the engine (a cycle); with the interval
         // cleared it can go.
@@ -995,7 +1003,10 @@ impl WebEngine {
     pub fn new(config: &str) -> Result<WebEngine, JsValue> {
         let cfg: Config =
             serde_json::from_str(config).map_err(|e| JsValue::from_str(&format!("config: {e}")))?;
-        web_sys::window().ok_or("no window")?;
+        // Without one it would try to connect for ever and never say why (Node before 22).
+        if !Reflect::has(&js_sys::global(), &"WebSocket".into()).unwrap_or(false) {
+            return Err(JsValue::from_str("no WebSocket here"));
+        }
         Ok(WebEngine {
             e: Engine::start(cfg),
         })
