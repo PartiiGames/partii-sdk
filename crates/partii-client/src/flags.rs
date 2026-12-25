@@ -933,7 +933,11 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead = format!("http://{}", l.local_addr().unwrap());
         drop(l);
-        let f = Flags::new(cfg(&dead));
+        // (Windows takes 2 s to say so.)
+        let f = Flags::new(FlagsConfig {
+            timeout: Duration::from_secs(20),
+            ..cfg(&dead)
+        });
         let r = f.refresh();
         assert!(!r.ok && r.source == Source::Defaults && r.error.unwrap().starts_with("network"));
         assert_eq!(f.get_int("net.copies"), 1);

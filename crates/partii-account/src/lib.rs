@@ -93,7 +93,8 @@ pub struct AccountConfig {
     /// Where the device id and entitlement cache live (the game's save folder).
     pub data_dir: PathBuf,
     pub display_name: String,
-    /// The save slots the game uses: fetched at sign-in, for `read_save`. Name them all.
+    /// The save slots the game reads: fetched at sign-in, so `read_save` has them once `ready` is
+    /// true. (Another one is fetched after its first `read_save`; `take_save_changed` names it then.)
     pub slots: Vec<String>,
     /// Combines this device's copy of a save with another device's newer one. Set one, even
     /// `merge_objects`: without it, a save made while another device saved writes over that
@@ -107,6 +108,13 @@ pub struct AccountConfig {
     /// };
     /// ```
     pub merge: Option<Merge>,
+    /// Slots the game only writes, or where only the newest matters: settings, statistics it counts
+    /// itself, the last level looked at. A write there always goes over what Partii has: it isn't
+    /// merged, needs no `read_save` first, and never ends in a conflict. That also goes for one that
+    /// waited for a connection, whatever another device wrote since.
+    ///
+    /// **Never for progress**: a new game on a second device would replace it.
+    pub last_write_wins: Vec<String>,
     /// The game's version, platform ("macos", "ios", …; `this_platform()`)
     /// and build ("steam", "demo", "appstore", …): every event carries them.
     pub version: String,
@@ -127,6 +135,7 @@ impl Default for AccountConfig {
             display_name: "Player".into(),
             slots: Vec::new(),
             merge: None,
+            last_write_wins: Vec::new(),
             version: String::new(),
             platform: this_platform().into(),
             build: String::new(),
@@ -163,8 +172,15 @@ struct State {
     /// slot → the revision whose content the game was given, or wrote itself. Only that can be what
     /// the game's next write was made from.
     given: HashMap<String, i64>,
-    /// slot → what `take_save_conflict` gave. Written again, it's the player's choice.
-    taken: HashMap<String, String>,
+    /// slot → the revision that what the game has comes from (0: none there), once it read or wrote
+    /// the slot.
+    asked: HashMap<String, i64>,
+    /// Slots with something the game hasn't read, for `take_save_changed`.
+    changed: Vec<String>,
+    /// Slots being fetched because the game read them, and when the others were.
+    fetching: HashMap<String, Option<Instant>>,
+    /// `AccountConfig::last_write_wins`.
+    last_wins: HashSet<String>,
     /// The first sign-in didn't work yet: what's written waits.
     offline: bool,
     /// Someone else signed in, and the game can't know yet: what it writes is still this player's.
@@ -172,8 +188,8 @@ struct State {
     /// Files to bring up to date, and the thread that does it.
     dirty: HashSet<saves::Key>,
     disk: Option<Sender<()>>,
-    /// `forget_player`: nothing more goes on the disk until someone signs in.
-    forgotten: bool,
+    /// `forget_player`: whose. Nothing more goes on the disk until someone signs in.
+    forgotten: Option<String>,
     /// Files that couldn't be read: whose (a hash), and the slot.
     damaged: Vec<(u64, String)>,
     /// Files that couldn't be written: why, and whether the game was told.
@@ -273,6 +289,8 @@ pub enum PlayerChange {
 enum Job {
     /// The game wrote this slot; the content is in `State::kept`.
     Write(String),
+    /// The game read a slot that wasn't fetched.
+    Fetch(String),
     Refresh,
     Checkout,
     Login(Value),
@@ -597,6 +615,8 @@ fn signed_in(
     let changed = new.is_some_and(|id| id != before) && (s.player_id.is_some() || ended);
     let along = !changed || merged;
     if changed {
+        // Whatever this player has, the game hasn't read it.
+        s.asked.values_mut().for_each(|rev| *rev = -1);
         for (rev, text) in s.saves.values_mut() {
             // The revs were the last player's.
             *rev = 0;
@@ -690,9 +710,9 @@ impl Drop for Account {
 }
 
 impl Account {
-    /// Wait until what's kept is on the disk, half a second at most.
+    /// Wait until what's kept is on the disk, a fifth of a second at most.
     fn files_done(&self) {
-        let until = Instant::now() + Duration::from_millis(500);
+        let until = Instant::now() + saves::GAME_WAIT;
         while Instant::now() < until {
             {
                 let s = lock(&self.st);
@@ -717,6 +737,8 @@ impl Account {
                 .join(format!("partii-saves-{}", slot_for(&cfg.game))),
             achievements_path,
         );
+        // (Not for long: this is the game's own thread.)
+        let one = store.locked(saves::GAME_WAIT);
         let (kept, damaged) = store.load();
         let me = match &cfg.player_token {
             Some(token) => token_player(token),
@@ -727,7 +749,8 @@ impl Account {
             let mut s = lock(&st);
             s.kept = kept;
             s.damaged = damaged;
-            s.unlocks = store.queue(me.as_deref());
+            s.last_wins = cfg.last_write_wins.iter().cloned().collect();
+            s.unlocks = store.queue();
             s.unlocks_known = s.unlocks.iter().map(QueuedAchievement::key).collect();
             if let Some(me) = &me {
                 s.saves = store.seen(me);
@@ -736,13 +759,14 @@ impl Account {
             s.disk = Some(wake);
             s.say_damaged();
         }
+        drop(one);
         {
             let (store, st, merge) = (store.clone(), st.clone(), cfg.merge);
             std::thread::Builder::new()
                 .name("partii-saves".into())
                 .spawn(move || {
                     let me = lock(&st).me().to_string();
-                    store.tidy(&me);
+                    store.tidy(&me, std::time::SystemTime::now());
                     saves::disk(store, merge, &st, woken);
                 })
                 .expect("partii-saves thread");
@@ -1046,6 +1070,14 @@ impl Account {
                                 std::thread::spawn(move || watch_purchase(&c, &game, &st, &cache));
                             }
                         }
+                        Job::Fetch(slot) => {
+                            // (Unless it came with the sign-in.)
+                            if !lock(&shared).saves.contains_key(&slot) {
+                                fetch(&c, &cfg.game, &shared, &slot);
+                            }
+                            let done = Some(Instant::now());
+                            lock(&shared).fetching.insert(slot, done);
+                        }
                         Job::Write(slot) => send_new(&c, &cfg, &shared, &slot),
                         Job::Checkout => {
                             let out = match c.json(
@@ -1075,7 +1107,7 @@ impl Account {
                             let out = match c.json("playersLogin", &[], Some(body)) {
                                 Ok(v) if token_of(&v).is_some() => {
                                     c.player_token = token_of(&v);
-                                    lock(&shared).forgotten = false;
+                                    lock(&shared).forgotten = None;
                                     let merged = v["merged"] == true;
                                     signed_in(&shared, &v, merged, false, &store, cfg.merge);
                                     after_login(&c, &cfg, &shared, &cache_path);
@@ -1138,7 +1170,7 @@ impl Account {
                                 continue;
                             }
                             c.player_token = v["player_token"].as_str().map(str::to_string);
-                            lock(&shared).forgotten = false;
+                            lock(&shared).forgotten = None;
                             signed_in(&shared, &v, merged, false, &store, cfg.merge);
                             after_login(&c, &cfg, &shared, &cache_path);
                             sync_achievements(&c, &cfg.game, &shared);
@@ -1364,10 +1396,51 @@ impl Account {
         lock(&self.st).checkout.take()
     }
     /// A slot's JSON text: this player's save that Partii doesn't have yet (`save_waits`), else the
-    /// last copy Partii had, also without a connection. None if there is none. Without a connection
-    /// that may mean this device never saw one: what the game writes then doesn't go over it.
+    /// last copy Partii had, also without a connection. None if there is none that this device knows
+    /// of, which before `ready` only means that Partii wasn't asked yet.
+    ///
+    /// So read each slot once `ready` is true, and again whenever `take_save_changed` names it: that
+    /// also covers a game that starts to play without waiting for `ready`, or offline.
+    ///
+    /// ```no_run
+    /// # use partii_account::{Account, AccountConfig};
+    /// # struct Progress; impl Progress { fn load(_: Option<String>) -> Self { Progress } }
+    /// let acct = Account::start(AccountConfig {
+    ///     slots: vec!["progress".into()],
+    ///     ..AccountConfig::default()
+    /// });
+    /// let mut progress = Progress::load(None);
+    /// let mut read = false;
+    /// // Each frame (without a connection `ready` stays false: `error` says so, and the last copy
+    /// // on this device is what there is):
+    /// if !read && (acct.ready() || acct.error().is_some()) {
+    ///     read = true;
+    ///     progress = Progress::load(acct.read_save("progress"));
+    /// }
+    /// while let Some(slot) = acct.take_save_changed() {
+    ///     // Something newer is there: take it in (or ask the player), then save on.
+    ///     if slot == "progress" { progress = Progress::load(acct.read_save("progress")); }
+    /// }
+    /// ```
     pub fn read_save(&self, slot: &str) -> Option<String> {
-        lock(&self.st).read(slot)
+        let (text, fetch) = lock(&self.st).read(slot);
+        if fetch {
+            let _ = self.jobs.send(Job::Fetch(slot.to_string()));
+        }
+        text
+    }
+    /// A slot with something in it that the game hasn't read, once each: read it again
+    /// (`read_save`). It names a slot when
+    ///
+    /// * what the game wrote was stored together with something else (`merge`, `merge_objects`), or
+    ///   wasn't stored because another save stayed (`take_save_error` says "conflict" too);
+    /// * the game read or wrote it before Partii's was here, and Partii's is another one.
+    ///
+    /// A game that never asks keeps saving what it has: its writes are then merged with what it
+    /// didn't see each time, or don't get stored.
+    pub fn take_save_changed(&self) -> Option<String> {
+        let mut s = lock(&self.st);
+        (!s.changed.is_empty()).then(|| s.changed.remove(0))
     }
     /// Is what `read_save` gives not on the platform yet? For a game that wants to say "Only on
     /// this device so far".
@@ -1386,19 +1459,16 @@ impl Account {
     /// it was made from what the game read; if it had to wait, or the game never read the slot,
     /// theirs stays and `take_save_conflict` has this one.
     ///
-    /// So read a slot once at the start, also one the game only ever writes, like its settings.
-    /// Else its saves stop being stored as soon as there is one from an earlier start
-    /// (`take_save_error` and the log say so):
+    /// So read a slot first (`read_save` has an example). One the game only ever writes, like its
+    /// settings, goes into `AccountConfig::last_write_wins`; else its saves stop being stored as soon
+    /// as there is one from an earlier start (`take_save_error` and the log say so):
     ///
     /// ```no_run
     /// # use partii_account::{Account, AccountConfig};
     /// let acct = Account::start(AccountConfig {
-    ///     slots: vec!["settings".into()],
+    ///     last_write_wins: vec!["settings".into()],
     ///     ..AccountConfig::default()
     /// });
-    /// // Once, as soon as `acct.ready()`, or when the player starts without a connection:
-    /// let _ = acct.read_save("settings");
-    /// // From then on, whenever they change:
     /// acct.write_save("settings", r#"{"volume":7}"#);
     /// ```
     pub fn write_save(&self, slot: &str, contents: &str) -> bool {
@@ -1454,15 +1524,21 @@ impl Account {
         let mut s = lock(&self.st);
         (!s.save_errors.is_empty()).then(|| s.save_errors.remove(0))
     }
-    /// A save that had to wait on this device while another device saved the same slot, for a game
-    /// without a `merge`: the other one stayed (`read_save`), and this is yours, once. Kept on this
-    /// device until you take it, the newest per slot. To use yours after all, write it again:
+    /// A save of this device that lost to another one of the same slot, for a game without a `merge`:
+    /// the other one stayed (`read_save`), and this is yours, once per run. It's kept on this
+    /// device, the newest per slot, until the game writes the slot again or says that it's done with
+    /// it (`save_conflict_done`); closed before that, the game gets it again the next time. To use
+    /// yours after all, write it as it is:
     ///
     /// ```no_run
     /// # let acct = partii_account::Account::start(Default::default());
     /// # let the_player_wants_this_devices = true;
     /// if let Some(mine) = acct.take_save_conflict() {
-    ///     if the_player_wants_this_devices { acct.write_save(&mine.slot, &mine.contents); }
+    ///     if the_player_wants_this_devices {
+    ///         acct.write_save(&mine.slot, &mine.contents);
+    ///     } else {
+    ///         acct.save_conflict_done(&mine.slot);
+    ///     }
     /// }
     /// ```
     pub fn take_save_conflict(&self) -> Option<SaveConflict> {
@@ -1471,11 +1547,16 @@ impl Account {
             return None;
         }
         let k = s.take_conflict()?;
-        s.taken.insert(k.slot.clone(), k.data.clone());
         Some(SaveConflict {
             slot: k.slot,
             contents: k.data,
         })
+    }
+
+    /// The game has what it needs of `take_save_conflict`'s save (the player chose the other one):
+    /// it goes from this device.
+    pub fn save_conflict_done(&self, slot: &str) {
+        lock(&self.st).conflict_done(slot);
     }
 
     /// Remove what this device keeps of the player who plays now: the copy of their saves, saves
@@ -1487,11 +1568,12 @@ impl Account {
         let (me, others) = {
             let mut s = lock(&self.st);
             let me = s.me().to_string();
-            s.forgotten = true;
+            s.forgotten = Some(me.clone());
             s.kept.retain(|k| k.player != me);
             s.saves.clear();
             s.given.clear();
-            s.taken.clear();
+            s.asked.clear();
+            s.changed.clear();
             s.save_errors.clear();
             s.achieved.clear();
             s.owns = None;
@@ -1789,7 +1871,7 @@ fn refresh(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
     {
         let mut s = lock(st);
         s.owns = Some(owns.clone());
-        if s.forgotten {
+        if s.forgotten.is_some() {
             return;
         }
     }
@@ -1819,6 +1901,7 @@ fn refuse(job: Job, st: &Mutex<State>, code: &str, message: &str) {
             status: BuyStatus::Failed(message),
         }),
         Job::Write(_)
+        | Job::Fetch(_)
         | Job::Refresh
         | Job::SignedIn(..)
         | Job::Achievements
@@ -3131,7 +3214,7 @@ mod tests {
                 cloud.lock().unwrap()["p_sam/progress"],
                 (2, json!({"level":3}))
             );
-            assert!(kept_on_disk(&dir).is_empty());
+            until("gone from the disk", || kept_on_disk(&dir).is_empty());
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -3206,10 +3289,11 @@ mod tests {
                 );
                 assert_eq!(a.take_save_conflict(), None);
                 a.files_done();
-                assert!(kept_on_disk(&dir).is_empty());
-                // Written again, it's the save.
+                assert_eq!(kept_on_disk(&dir).len(), 1);
+                // Written again, it's the save, and nothing waits any more.
                 a.write_save(&mine.slot, &mine.contents);
                 until("saved", || a.pending_writes() == 0);
+                until("gone", || kept_on_disk(&dir).is_empty());
                 assert_eq!(
                     cloud.lock().unwrap()["p_sam/progress"],
                     (5, json!({"coins":5}))
@@ -3719,7 +3803,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-    // ---- What a review of the save kit found. The first helpers know the files; the rest
+    // ---- Saves: what's kept, and what goes over what. The first helpers know the files; the rest
     // is the public API.
 
     /// The files that hold what waits.
@@ -3833,9 +3917,28 @@ mod tests {
     }
 
     #[test]
-    fn a_new_game_begun_online_without_reading_replaces_nothing() {
+    fn a_slot_written_unread_tells_its_maker_why() {
         let _ = log::set_logger(&Warned);
         log::set_max_level(log::LevelFilter::Warn);
+        let dir = new_dir("why");
+        let cloud = Cloud::default();
+        put(&cloud, "p_guest/only-here", 7, json!({"level":50}));
+        let (edge, _) = fake(partii(cloud, false));
+        let a = play(&dir, &edge, None, None);
+        for _ in 0..2 {
+            a.write_save("only-here", r#"{"level":1}"#);
+            let e = refusal_of(&a);
+            assert_eq!(e.code, "conflict");
+            assert!(e.message.contains(r#"read_save("only-here")"#), "{e:?}");
+            // Each time to the game, once to the log.
+            let said = WARNED.lock().unwrap();
+            assert_eq!(said.iter().filter(|m| m.contains(&e.message)).count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_game_begun_online_without_reading_replaces_nothing() {
         for merge in MERGES {
             let dir = new_dir("begun-online");
             let cloud = Cloud::default();
@@ -3846,23 +3949,10 @@ mod tests {
             until("answered", || a.pending_writes() == 0);
             let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
             assert_eq!(there, json!({"level":50}));
-            // Its maker sees why at the first try.
-            let said = a.take_save_error();
-            assert_eq!(said.is_some(), merge.is_none());
-            if let Some(e) = said {
-                assert_eq!(e.code, "conflict");
-                assert!(e.message.contains(r#"read_save("progress")"#), "{e:?}");
-                assert!(WARNED
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m.contains(&e.message)));
-                // Each time to the game, once to the log.
-                a.write_save("progress", r#"{"level":1}"#);
-                assert_eq!(refusal_of(&a).message, e.message);
-                let warned = WARNED.lock().unwrap();
-                assert_eq!(warned.iter().filter(|m| m.contains(&e.message)).count(), 1);
-            }
+            // It hears so, merged or not.
+            assert_eq!(a.take_save_error().is_some(), merge.is_none());
+            assert_eq!(a.take_save_changed().as_deref(), Some("progress"));
+            assert_eq!(a.take_save_changed(), None);
             // Once it has read it, its own saves count.
             assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":50}"#));
             a.write_save("progress", r#"{"level":2}"#);
@@ -4244,31 +4334,25 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&saves), 0o700);
         assert!(files().iter().all(|f| mode(f) == 0o600));
-        let age = |days: u64| {
-            for f in files() {
-                let f = std::fs::OpenOptions::new().append(true).open(f).unwrap();
-                let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
-                f.set_modified(at).unwrap();
-            }
+        // Sam plays every day until day 60, Ada never again.
+        let day = |n: u64| std::time::SystemTime::now() + Duration::from_secs(n * 86_400);
+        let store = files_of(&dir);
+        let left = |player: &str, n: u64| {
+            store.tidy(player, day(n));
+            files()
+                .iter()
+                .filter(|p| p.extension().is_some_and(|x| x == "wait"))
+                .count()
         };
-        // Sam plays. After 89 days Ada's is still here, after 91 it's gone, and Sam's isn't.
-        for (days, left) in [(89, 2), (91, 1)] {
-            age(days);
-            drop(launch(&dir, OFFLINE, Some(token_for("p_sam"))));
-            until("tidied", || files().len() == left);
-        }
+        assert_eq!(left("p_sam", 60), 2);
+        // After 90 days once more, a week later: Ada's is gone.
+        assert_eq!([89, 91, 97].map(|n| left("p_sam", n)), [2, 2, 2]);
+        assert_eq!([98, 99].map(|n| left("p_sam", n)), [1, 1]);
+        // The 90 days begin when Sam doesn't play here any more: on day 99.
+        assert_eq!([188, 190, 196].map(|n| left("p_eve", n)), [1, 1, 1]);
         let sam = launch(&dir, OFFLINE, Some(token_for("p_sam")));
         assert_eq!(sam.read_save("progress").as_deref(), Some(r#"{"level":1}"#));
-        // The 90 days begin when Sam doesn't play here any more.
-        age(60);
-        until("ada", || {
-            drop(launch(&dir, OFFLINE, Some(token_for("p_sam"))));
-            let new = files().iter().all(|f| {
-                let at = std::fs::metadata(f).unwrap().modified().unwrap();
-                at.elapsed().is_ok_and(|e| e < Duration::from_secs(3600))
-            });
-            new
-        });
+        drop(sam);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4321,7 +4405,9 @@ mod tests {
         let Ok(dir) = std::env::var("PARTII_TEST_LOCK") else {
             return;
         };
-        let _one = files_of(Path::new(&dir)).locked().expect("the lock");
+        let _one = files_of(Path::new(&dir))
+            .locked(Duration::from_secs(2))
+            .expect("the lock");
         std::fs::write(Path::new(&dir).join("held"), "").unwrap();
         settle(60_000);
     }
@@ -4339,12 +4425,18 @@ mod tests {
         let store = files_of(&dir);
         // It's kept out for as long as it waits, and no longer.
         let start = Instant::now();
-        assert!(store.locked().is_none(), "two at once");
+        assert!(
+            store.locked(Duration::from_secs(2)).is_none(),
+            "two at once"
+        );
         assert!(start.elapsed() >= Duration::from_secs(2));
         // A process that's killed leaves no lock behind.
         other.kill().unwrap();
         other.wait().unwrap();
-        assert!(store.locked().is_some(), "still locked");
+        assert!(
+            store.locked(Duration::from_secs(2)).is_some(),
+            "still locked"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4407,6 +4499,279 @@ mod tests {
                 .iter()
                 .any(|k| k.data == r#"{"level":2}"#)
         });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_slot_that_is_only_written_goes_on_being_saved() {
+        for merge in MERGES {
+            let dir = new_dir("only-written");
+            let cloud = Cloud::default();
+            let (edge, down) = may_fail(cloud.clone(), false);
+            let start = |edge: &str| {
+                Account::start(AccountConfig {
+                    edge: edge.into(),
+                    key: Some("pk_x".into()),
+                    game: "g".into(),
+                    data_dir: dir.clone(),
+                    merge,
+                    last_write_wins: vec!["settings".into()],
+                    analytics: false,
+                    ..AccountConfig::default()
+                })
+            };
+            let there = || cloud.lock().unwrap()["p_guest/settings"].1.clone();
+            for n in 1..=9 {
+                let a = start(&edge);
+                until("ready", || a.ready());
+                a.write_save("settings", &json!({ "volume": n }).to_string());
+                until("saved", || a.pending_writes() == 0);
+                assert_eq!(there(), json!({ "volume": n }));
+                assert_eq!((a.take_save_error(), a.take_save_changed()), (None, None));
+                assert_eq!(a.take_save_conflict(), None);
+            }
+            // Another device wrote, and this one waited: it's still the last that counts.
+            *down.lock().unwrap() = true;
+            let a = start(&edge);
+            until("ready", || a.ready());
+            a.write_save("settings", r#"{"volume":10}"#);
+            refusal_of(&a);
+            drop(a);
+            put(
+                &cloud,
+                "p_guest/settings",
+                40,
+                json!({"volume":3,"dark":true}),
+            );
+            *down.lock().unwrap() = false;
+            let a = start(&edge);
+            a.write_save("settings", r#"{"volume":11}"#);
+            until("saved", || a.ready() && a.pending_writes() == 0);
+            assert_eq!(there(), json!({"volume":11}));
+            assert_eq!(a.take_save_conflict(), None);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The game's loop of `read_save`'s docs, on a new device: it reads before the sign-in is through.
+    #[test]
+    fn a_game_that_read_too_early_is_told_to_read_again() {
+        for merge in MERGES {
+            // The slot is named in the config, or not.
+            for named in [true, false] {
+                let dir = new_dir("too-early");
+                let cloud = Cloud::default();
+                put(&cloud, "p_guest/progress", 7, json!({"level":5}));
+                let up = partii(cloud.clone(), false);
+                let (edge, _) = fake(move |c, t, b| {
+                    settle(20);
+                    up(c, t, b)
+                });
+                let a = Account::start(AccountConfig {
+                    edge,
+                    key: Some("pk_x".into()),
+                    game: "g".into(),
+                    data_dir: dir.clone(),
+                    slots: named.then(|| "progress".to_string()).into_iter().collect(),
+                    merge,
+                    analytics: false,
+                    ..AccountConfig::default()
+                });
+                assert_eq!(a.read_save("progress"), None);
+                until("told", || {
+                    a.take_save_changed().as_deref() == Some("progress")
+                });
+                assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":5}"#));
+                for level in [6, 7, 8] {
+                    a.write_save("progress", &json!({ "level": level }).to_string());
+                    until("saved", || a.pending_writes() == 0);
+                    assert_eq!((a.take_save_error(), a.take_save_changed()), (None, None));
+                }
+                let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+                assert_eq!(there, json!({"level":8}));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_stored_differently_is_said_and_a_new_device_isnt() {
+        let dir = new_dir("differently");
+        let cloud = Cloud::default();
+        let (edge, _) = fake(partii(cloud.clone(), false));
+        // Nothing there, read too early or not: no news.
+        let a = launch_with(&dir, &edge, Some(merge_objects));
+        assert_eq!(a.read_save("progress"), None);
+        until("ready", || a.ready());
+        a.write_save("progress", r#"{"a":1}"#);
+        until("saved", || a.pending_writes() == 0);
+        assert_eq!(a.take_save_changed(), None);
+        // Another device wrote: it's in what's stored now, and the game's next save knows nothing of it.
+        put(&cloud, "p_guest/progress", 9, json!({"b":2}));
+        for n in 2..4 {
+            a.write_save("progress", &json!({ "a": n }).to_string());
+            until("saved", || a.pending_writes() == 0);
+            assert_eq!(a.take_save_changed().as_deref(), Some("progress"));
+        }
+        assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"a":3,"b":2}"#));
+        a.write_save("progress", r#"{"a":4}"#);
+        until("saved", || a.pending_writes() == 0);
+        assert_eq!(a.take_save_changed(), None);
+        drop(a);
+        // The next start, offline first: the copy is old by the time Partii answers.
+        put(&cloud, "p_guest/progress", 20, json!({"c":3}));
+        let a = launch_with(&dir, &edge, Some(merge_objects));
+        a.read_save("progress");
+        until("told", || a.take_save_changed().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lock_somebody_else_holds_doesnt_hold_up_the_game() {
+        let dir = new_dir("held-lock");
+        drop(launch(&dir, OFFLINE, Some(token_for("p_sam"))));
+        settle(100);
+        let store = files_of(&dir);
+        let one = store.locked(Duration::from_secs(2)).expect("the lock");
+        let quick = |what: &str, start: Instant| {
+            assert!(
+                start.elapsed() < Duration::from_millis(350),
+                "{what}: {:?}",
+                start.elapsed()
+            );
+        };
+        let t = Instant::now();
+        let a = launch(&dir, OFFLINE, Some(token_for("p_sam")));
+        quick("start", t);
+        let t = Instant::now();
+        a.write_save("progress", r#"{"level":9}"#);
+        a.read_save("progress");
+        quick("write and read", t);
+        // It gets there without the lock too, and is gone again after forget_player.
+        until("kept", || !waiting_files(&dir).is_empty());
+        a.write_save("progress", r#"{"level":10}"#);
+        let t = Instant::now();
+        a.forget_player();
+        quick("forget_player", t);
+        settle(2500);
+        assert!(waiting_files(&dir).is_empty());
+        let t = Instant::now();
+        drop(a);
+        quick("the end", t);
+        drop(one);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_locked_is_used_at_once() {
+        let dir = new_dir("no-lock");
+        // Where the lock's file goes there's a folder.
+        std::fs::create_dir_all(dir.join("partii-saves-g/lock")).unwrap();
+        let t = Instant::now();
+        let a = launch(&dir, OFFLINE, None);
+        a.write_save("progress", r#"{"level":9}"#);
+        until("kept", || !waiting_files(&dir).is_empty());
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wrong_clock_deletes_nothing() {
+        let days = |n: u64| Duration::from_secs(n * 86_400);
+        let now = std::time::SystemTime::now();
+        let dir = new_dir("clock");
+        launch(&dir, OFFLINE, Some(token_for("p_sam"))).write_save("progress", "1");
+        until("kept", || waiting_files(&dir).len() == 1);
+        settle(100);
+        let store = files_of(&dir);
+        let sams = waiting_files(&dir).pop().unwrap();
+        let written = |at| {
+            let f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&sams)
+                .unwrap();
+            f.set_modified(at).unwrap();
+        };
+        // Written while the clock said 1970, or next year: it counts from today.
+        for at in [std::time::UNIX_EPOCH + days(1), now + days(365)] {
+            written(at);
+            store.tidy("p_ada", now);
+            assert!(sams.exists());
+            let since = sams.metadata().unwrap().modified().unwrap();
+            assert!(since <= now && since + Duration::from_secs(5) > now);
+        }
+        // The clock is a year ahead for a day, and right again.
+        store.tidy("p_ada", now + days(365));
+        store.tidy("p_ada", now + days(366));
+        assert!(sams.exists());
+        store.tidy("p_ada", now + days(1));
+        store.tidy("p_ada", now + days(91));
+        assert!(sams.exists(), "the look that was wrong doesn't count");
+        store.tidy("p_ada", now + days(99));
+        assert!(!sams.exists());
+        assert_eq!(
+            std::fs::read_dir(sams.parent().unwrap()).unwrap().count(),
+            1,
+            "the lock"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_under_way_doesnt_come_back_after_forget_player() {
+        let dir = new_dir("under-way");
+        let up = partii(Cloud::default(), false);
+        let (edge, _) = fake(move |c, t, b| {
+            if c.starts_with("PUT") {
+                settle(500);
+            }
+            up(c, t, b)
+        });
+        let a = play(&dir, &edge, Some("pt_sam"), None);
+        a.write_save("progress", r#"{"diary":1}"#);
+        settle(200);
+        a.forget_player();
+        settle(1000);
+        assert_eq!((a.read_save("progress"), a.save_rev("progress")), (None, 0));
+        assert_eq!(a.take_save_changed(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_save_that_lost_stays_until_the_game_is_done_with_it() {
+        let dir = new_dir("until-done");
+        let cloud = Cloud::default();
+        put(&cloud, "p_guest/progress", 5, json!({"level":1}));
+        let (edge, _) = fake(partii(cloud.clone(), false));
+        let a = play(&dir, &edge, None, None);
+        a.write_save("progress", r#"{"level":2}"#);
+        refusal_of(&a);
+        let mine = a.take_save_conflict().unwrap();
+        assert_eq!(
+            (mine.contents.as_str(), a.take_save_conflict()),
+            (r#"{"level":2}"#, None)
+        );
+        drop(a);
+        // Closed before the player chose: it's asked again.
+        let a = play(&dir, &edge, None, None);
+        assert_eq!(a.take_save_conflict(), Some(mine));
+        a.save_conflict_done("progress");
+        drop(a);
+        let a = play(&dir, &edge, None, None);
+        assert_eq!(a.take_save_conflict(), None);
+        // Not taken yet: writing on doesn't throw it away unseen.
+        a.write_save("progress", r#"{"level":3}"#);
+        refusal_of(&a);
+        a.read_save("progress");
+        a.write_save("progress", r#"{"level":4}"#);
+        until("saved", || a.pending_writes() == 0);
+        assert_eq!(a.take_save_conflict().unwrap().contents, r#"{"level":3}"#);
+        a.write_save("progress", r#"{"level":5}"#);
+        until("saved", || a.pending_writes() == 0);
+        until("gone", || kept_on_disk(&dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

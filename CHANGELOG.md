@@ -14,21 +14,35 @@
    ```
 
    What isn't sent by then is on the device and goes out the next time the game runs. Don't show "Saved" only because the loop ended: `pending_writes() == 0` means saved, else say what `error` says.
-2. **Writing a slot without reading it first.** Call `read_save` at the start, also without a connection. A save written without having read what was there no longer goes over it: your `merge` combines both, and without a merge the one that was there stays, `take_save_error` says "conflict", and `take_save_conflict` has yours. Until now a new game begun offline could replace the player's progress. This goes for a slot the game only ever writes too, like its settings: name it in `AccountConfig::slots` and call `read_save` on it once at the start, or its saves stop being stored (`take_save_error` and one line in the log say so).
-3. **`merge_objects` for numbers that only go up.** For a save that had to wait, Partii's keys win now (this device's did). Then an old save can't undo newer progress, but a higher level reached offline doesn't win either: write your own merge that keeps the higher one.
+2. **Writing a slot without having read it.** Read each slot once `ready()` is true, not only at the very start, and again whenever the new `take_save_changed` names it:
 
-It compiles as it is. `partii-account`, `bevy_partii` and `partii` are 0.4.0, `partii-client` is 0.3.1; the other crates stay as they are.
+   ```rust
+   if !read && (acct.ready() || acct.error().is_some()) {
+       read = true;
+       progress = Progress::load(acct.read_save("progress"));
+   }
+   while let Some(slot) = acct.take_save_changed() {
+       // Partii has something in this slot that the game hasn't read: read it again.
+       if slot == "progress" { progress = Progress::load(acct.read_save("progress")); }
+   }
+   ```
 
-- `partii-account`: **a save that couldn't be stored waits instead of being dropped.** Until now a write that got no answer, or was refused in the middle of a game, was gone: `pending_writes` went to 0 and `error` said nothing. Now it waits on this device, the newest per slot, also after a restart. A save made without a connection since launch does too.
+   A save written without having read what's there doesn't go over it: your `merge` combines both, and without a merge the one that was there stays, `take_save_error` and one line in the log say why, and `take_save_conflict` has yours. A slot the game only ever writes, like its settings, goes into the new `AccountConfig::last_write_wins`, where the newest write always counts. Not for progress.
+3. **`merge_objects` for numbers that only go up.** For a save that had to wait, Partii's keys win now, and this device's otherwise. A higher level reached offline doesn't win by itself: write your own merge that keeps the higher one.
+
+It compiles as it is, unless you write out every field of `AccountConfig` (add `last_write_wins: Vec::new()`, or end it with `..AccountConfig::default()`). `partii-account`, `bevy_partii` and `partii` are 0.4.0, `partii-client` is 0.3.1; the other crates stay as they are.
+
+- `partii-account`: **a save that couldn't be stored waits on this device**, the newest per slot, also after a restart. A save made without a connection since launch does too.
   - No connection, Partii down (5xx) or busy (429): it's sent again by itself, one request at a time, with growing and randomly spread pauses (2 s up to 2 minutes, and never sooner than `Retry-After`). `error` says "Not saved yet, trying again", and nothing once it's through.
   - Refused because of who's signed in (401 or 403): `error` says why ("Not saved yet: you're signed out. Sign in again and it will be saved."). It's sent when the same player is signed in again, never as another player or the device's guest. A guest who joins an account takes theirs along.
   - `take_save_error` reports each once, as before. A game that writes the slot again then is fine: the newer write takes the place of the one that waits.
   - A save is dropped only when Partii itself says that it can never be stored (over 2 MB, a bad slot name, a slot only the game's server writes); `take_save_error` says why. Any other answer may come from something on the way, and the save waits.
   - One that ran out of time six times in a row is too much for the connection: `take_save_error` says "too_slow", and it's sent again at the next start, sign-in or `refresh`, not by itself all the time.
 - `partii-account`: **the last copy of each save Partii had is on the device**, so `read_save` works without a connection. It gives the save that still waits, if there is one; the new `save_waits` says that it isn't on Partii yet.
-- `partii-account`: **another device's save isn't lost to one that waited.** A save keeps the revision whose content the game was given. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays and `take_save_conflict` gives you this device's, kept until you take it. Written again as it is, it goes over the other one: that's the player's choice. (A save that never had to wait, made from what the game read, still goes over a newer one of another device when there's no merge, as before: set one.)
-- `partii-account`: **the files on the device are safe to lose power on.** One file per player and slot, whole or not at all, that only the user of the device can read. Two running copies of a game don't take each other's away. If the disk is full, `take_save_error` says "not_kept" while the save is only in memory, and an older file never comes back. A damaged one is put aside and costs that one save: "damaged".
-- `partii-account`: saves of someone who hasn't played on the device for 90 days are removed from it. New: `forget_player` removes what the device keeps of the player at once, for a sign-out on a device that others use.
+- `partii-account`: **two devices.** A save keeps the revision whose content the game was given. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays and `take_save_conflict` gives you this device's. It's kept until the game writes the slot again or calls the new `save_conflict_done`. Written again as it is, it goes over the other one: that's the player's choice. (A save that never had to wait, made from what the game read, still goes over a newer one of another device when there's no merge, as before: set one.)
+- `partii-account`: **the files on the device.** One file per player and slot, whole or not at all, that only the user of the device can read. Two running copies of a game don't take each other's away. If the disk is full, `take_save_error` says "not_kept" while the save is only in memory. A damaged one is put aside and costs that one save: "damaged".
+- `partii-account`: saves of someone who hasn't played on the device for 90 days are removed from it (after a second look a week later, in case the clock was wrong). New: `forget_player` removes what the device keeps of the player at once, for a sign-out on a device that others use.
+- `partii-account`: a slot that isn't in `AccountConfig::slots` is fetched after its first `read_save`; `take_save_changed` names it when something is there.
 - `partii-account`: a sign-in answered without a token counts as refused.
 - `partii-account`: the docs of `pending_writes` have an example of waiting with a limit. What isn't sent by then goes out the next time the game runs.
 - `partii-account`: an achievement Partii didn't answer is sent again by itself, with the same pauses, and one refused because of who's signed in waits for that player. New: `take_achievement_error`, for an achievement the game doesn't have.
