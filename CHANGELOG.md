@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.4.2 (not released)
+## 0.4.2 (2026-12-25)
+
+**If more than one player uses your game on the same device, update to this version.**
 
 `partii-account` and `bevy_partii`. No game has to change anything to update; what differs is only what happens once a sign-in has ended.
 
