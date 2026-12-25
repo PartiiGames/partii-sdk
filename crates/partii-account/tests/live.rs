@@ -63,6 +63,56 @@ fn saves_merge_across_devices_of_one_player() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Played without a connection: saved twice, closed, and started again with one. The newest save is
+/// on the platform and on the player's next device; while it waited, `error` said so.
+#[test]
+fn saves_made_offline_arrive_after_a_restart() {
+    let (Ok(edge), Ok(key)) = (std::env::var("PARTII_API"), std::env::var("PARTII_KEY")) else {
+        eprintln!("skip: set PARTII_API and PARTII_KEY");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("partii-account-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let play = |edge: &str| {
+        Account::start(AccountConfig {
+            edge: edge.into(),
+            key: Some(key.clone()),
+            game: "account-test".into(),
+            data_dir: dir.clone(),
+            slots: vec!["offline".into()],
+            analytics: false,
+            ..AccountConfig::default()
+        })
+    };
+    let a = play(&edge);
+    wait("signed in", || a.ready());
+    a.write_save("offline", r#"{"level":1}"#);
+    wait("saved", || a.pending_writes() == 0);
+    let rev = a.save_rev("offline");
+    drop(a);
+
+    let a = play("http://127.0.0.1:9");
+    a.write_save("offline", r#"{"level":2}"#);
+    a.write_save("offline", r#"{"level":3,"x":2.0}"#);
+    wait("both kept, as one", || {
+        a.pending_writes() == 1 && a.error().as_deref() == Some("Not saved yet, trying again")
+    });
+    drop(a);
+
+    let a = play(&edge);
+    wait("signed in again", || a.ready());
+    assert_eq!((a.pending_writes(), a.error()), (0, None));
+    assert_eq!((a.take_save_error(), a.take_save_conflict()), (None, None));
+    assert_eq!(a.save_rev("offline"), rev + 1, "one write, no conflict");
+    drop(a);
+
+    let b = play(&edge);
+    wait("read back", || b.ready());
+    let seen: Value = serde_json::from_str(&b.read_save("offline").unwrap()).unwrap();
+    assert_eq!((&seen["level"], seen["x"].as_f64()), (&json!(3), Some(2.0)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A guest links a provider (`fake` in dev and staging) and becomes a
 /// signed-in player, keeping its id; `client()` then calls player operations
 /// as that player. With `PARTII_UGC_GAME` (a game on the platform), it also

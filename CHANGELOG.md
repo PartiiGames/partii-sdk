@@ -2,14 +2,18 @@
 
 ## Unreleased
 
-- `partii-account`: **a save or achievement refused because of who's signed in is kept.** When Partii answered 401 or 403 (the player signed out or was banned in the middle of a game), the write was dropped: `pending_writes` went to 0 and `error` said nothing. Now it waits on this device.
-  - `pending_writes` counts it, and `error` says why in words to show ("Not saved yet: you're signed out. Sign in again and it will be saved."). `take_save_error` reports it once, as before.
-  - It's sent when the same player is signed in again, in this run or a later one, and never as another player or the device's guest. A guest who joins an account takes theirs along. It isn't asked again by itself: only at a sign-in, at `refresh`, and after another write is stored.
-  - A newer write of the slot takes its place. If another device saved meanwhile, your `merge` combines both; without one the newer of the two stays.
-  - A write queued before another player signed in (`player_changed`) waits for its own player too.
-  - What can never be stored (too large, a bad slot name, a slot only the game's server writes) is dropped, and `take_save_error` says why. New: `take_achievement_error`, for an achievement the game doesn't have.
-  - A game that waits for `pending_writes() == 0` before it quits needs a time limit, as the docs always said: it stays above 0 while the saves are refused.
-  - An achievement refused because of too many requests (429) stays queued.
+Only additions: a game that compiles against 0.3.0 compiles unchanged.
+
+- `partii-account`: **a save that couldn't be stored waits instead of being dropped.** Until now a write that got no answer, or was refused in the middle of a game, was gone: `pending_writes` went to 0 and `error` said nothing. Now it waits on this device, the newest per slot, also after a restart. A save made without a connection since launch does too.
+  - No connection, Partii down (5xx) or busy (429): it's sent again by itself, one request at a time, with growing and randomly spread pauses (2 s up to 2 minutes, and never sooner than `Retry-After`). `error` says "Not saved yet, trying again", and nothing once it's through.
+  - Refused because of who's signed in (401 or 403): `error` says why ("Not saved yet: you're signed out. Sign in again and it will be saved."). It's sent when the same player is signed in again, never as another player or the device's guest. A guest who joins an account takes theirs along.
+  - `take_save_error` reports each once, as before. A game that writes the slot again then is fine: the newer write takes the place of the one that waits.
+  - What can never be stored (too large, a bad slot name, a slot only the game's server writes) is dropped, and `take_save_error` says why.
+- `partii-account`: **another device's save isn't lost to one that waited.** A waiting save keeps the revision it was made from. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays, `take_save_error` says "conflict", and the new `take_save_conflict` gives you this device's, kept until you take it.
+- `partii-account`: `pending_writes` stays above 0 while saves wait, so **a game that waits for 0 before it quits needs a time limit** (its docs have an example). What isn't sent by then goes out the next time the game runs.
+- `partii-account`: an achievement refused because of who's signed in, or because of too many requests, stays queued. New: `take_achievement_error`, for an achievement the game doesn't have.
+- `partii-account`: a call that gets no answer ends after 60 seconds.
+- `partii-client`: `Client::call_within`: a JSON call with a time limit that also says how long the platform asks to wait (`Answer::retry_after`).
 
 ## 0.3.0 (not published yet)
 

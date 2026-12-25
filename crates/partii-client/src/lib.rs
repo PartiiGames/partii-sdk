@@ -14,6 +14,7 @@ pub mod reports;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
@@ -91,11 +92,41 @@ pub enum Reply {
     Bytes { status: u16, bytes: Vec<u8> },
 }
 
+/// What [`Client::call_within`] got back.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Answer {
+    pub status: u16,
+    /// The reply's JSON; `Null` when it had none.
+    pub body: Value,
+    /// How long the platform asks to wait before the next try (`Retry-After`, or the error's
+    /// `retry_after_ms`).
+    pub retry_after: Option<Duration>,
+}
+
+/// `Retry-After` in seconds (a date isn't read), or the error's own `retry_after_ms`.
+fn retry_after(header: Option<&str>, body: &Value) -> Option<Duration> {
+    let secs = header.and_then(|h| h.trim().parse::<u64>().ok());
+    let ms = body["error"]["retry_after_ms"].as_f64().map(|ms| ms as u64);
+    [secs.map(Duration::from_secs), ms.map(Duration::from_millis)]
+        .into_iter()
+        .flatten()
+        .max()
+}
+
 #[derive(Debug)]
 pub struct CallError {
     pub code: &'static str,
     pub message: String,
     pub hint: String,
+}
+
+/// A reply as it came.
+struct Got {
+    status: u16,
+    is_json: bool,
+    retry_after: Option<String>,
+    bytes: Vec<u8>,
 }
 
 fn encode(s: &str) -> String {
@@ -119,6 +150,55 @@ impl Client {
         raw: Option<Vec<u8>>,
         dry_run: bool,
     ) -> Result<Reply, CallError> {
+        let got = self.send(op, args, body, raw, dry_run, None)?;
+        let status = got.status;
+        if got.is_json {
+            let body = serde_json::from_slice(&got.bytes).unwrap_or(Value::Null);
+            Ok(Reply::Json { status, body })
+        } else {
+            Ok(Reply::Bytes {
+                status,
+                bytes: got.bytes,
+            })
+        }
+    }
+
+    /// A JSON call that ends within `limit`, whatever the network does (`call` waits as long as the
+    /// connection stays open), and says when to try again.
+    pub fn call_within(
+        &self,
+        id: &str,
+        args: &[(&str, &str)],
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<Answer, CallError> {
+        let op = op(id).ok_or_else(|| CallError {
+            code: "usage",
+            message: format!("no operation {id}"),
+            hint: String::new(),
+        })?;
+        let args: BTreeMap<String, String> = args
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let got = self.send(op, &args, body, None, false, Some(limit))?;
+        let body = serde_json::from_slice(&got.bytes).unwrap_or(Value::Null);
+        Ok(Answer {
+            status: got.status,
+            retry_after: retry_after(got.retry_after.as_deref(), &body),
+            body,
+        })
+    }
+
+    fn send(
+        &self,
+        op: &Op,
+        args: &BTreeMap<String, String>,
+        body: Option<&Value>,
+        raw: Option<Vec<u8>>,
+        dry_run: bool,
+        limit: Option<Duration>,
+    ) -> Result<Got, CallError> {
         let mut path = op.path.to_string();
         let mut query = Vec::new();
         for p in op.params {
@@ -211,6 +291,7 @@ impl Client {
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_global(limit)
             .build()
             .into();
         let net = |e: ureq::Error| CallError {
@@ -267,6 +348,11 @@ impl Client {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|t| t.contains("json"));
+        let retry_after = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let mut bytes = Vec::new();
         res.body_mut()
             .as_reader()
@@ -276,12 +362,12 @@ impl Client {
                 message: e.to_string(),
                 hint: String::new(),
             })?;
-        if is_json {
-            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            Ok(Reply::Json { status, body })
-        } else {
-            Ok(Reply::Bytes { status, bytes })
-        }
+        Ok(Got {
+            status,
+            is_json,
+            retry_after,
+            bytes,
+        })
     }
 
     /// Call by operation id with a JSON body; the reply's JSON (for code that
@@ -315,6 +401,32 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_is_the_longer_of_what_is_said() {
+        let body = serde_json::json!({ "error": { "retry_after_ms": 1500 } });
+        assert_eq!(retry_after(None, &Value::Null), None);
+        assert_eq!(retry_after(Some("soon"), &Value::Null), None);
+        assert_eq!(retry_after(None, &body), Some(Duration::from_millis(1500)));
+        assert_eq!(retry_after(Some("7"), &body), Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn call_within_ends_when_nothing_answers() {
+        // Accepts the connection, and never says a word.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = Client {
+            base: format!("http://{}", l.local_addr().unwrap()),
+            key: Some("pk_x".into()),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let e = c
+            .call_within("playersGuest", &[], None, Duration::from_millis(300))
+            .unwrap_err();
+        assert_eq!(e.code, "network");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn every_operation_is_well_formed() {
