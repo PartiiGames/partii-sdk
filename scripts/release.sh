@@ -4,6 +4,8 @@
 #   scripts/release.sh check     cargo-semver-checks against the last published versions
 #   scripts/release.sh dry-run   cargo publish --dry-run for every crate
 #   scripts/release.sh publish   publish for real (CARGO_REGISTRY_TOKEN must be set)
+#
+# A release of some crates only: name them all, `scripts/release.sh publish partii-client partii-account`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,6 +15,10 @@ ORDER=(
   partii-net partii-account partii-content partii-server
   bevy_partii partii
 )
+
+# The crates named after the command, else every one.
+WHICH=(--workspace)
+if [ $# -gt 1 ]; then WHICH=(); for c in "${@:2}"; do WHICH+=(-p "$c"); done; fi
 
 published() { cargo search "$1" --limit 1 2>/dev/null | grep -q "^$1 = "; }
 
@@ -24,13 +30,13 @@ case "${1:-}" in
     done
     ;;
   dry-run)
-    # Packages and verifies every crate together, in dependency order.
-    cargo publish --workspace --dry-run --allow-dirty
+    # Packages and verifies the crates together, in dependency order.
+    cargo publish "${WHICH[@]}" --dry-run --allow-dirty
     ;;
   publish)
     : "${CARGO_REGISTRY_TOKEN:?set CARGO_REGISTRY_TOKEN}"
     git diff --quiet || { echo "commit first"; exit 1; }
-    cargo publish --workspace
+    cargo publish "${WHICH[@]}"
     ;;
   *) echo "usage: $0 check|dry-run|publish"; exit 2 ;;
 esac

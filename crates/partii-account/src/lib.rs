@@ -28,7 +28,8 @@
 //! * **Achievements**: `unlock_achievement` / `achievement_progress`. They
 //!   queue on disk, so unlocks made offline reach partii later with the time
 //!   they happened; `take_unlocked` lists the new ones for an in-game toast.
-//!   Ones refused because of who's signed in wait the same way.
+//!   Ones Partii didn't answer or refused because of who's signed in wait as
+//!   saves do.
 //!
 //! All network work runs on one background thread; the frame never waits.
 //!
@@ -89,6 +90,17 @@ pub struct AccountConfig {
     pub display_name: String,
     /// Save slots fetched at sign-in (others are fetched on first read).
     pub slots: Vec<String>,
+    /// Combines this device's copy of a save with another device's newer one. Set one, even
+    /// `merge_objects`: without it, a save made while another device saved writes over that
+    /// device's progress.
+    ///
+    /// ```
+    /// # use partii_account::{merge_objects, AccountConfig};
+    /// let cfg = AccountConfig {
+    ///     merge: Some(merge_objects), // or your own: |slot, mine, theirs| Some(both)
+    ///     ..AccountConfig::default()
+    /// };
+    /// ```
     pub merge: Option<Merge>,
     /// The game's version, platform ("macos", "ios", …; `this_platform()`)
     /// and build ("steam", "demo", "appstore", …): every event carries them.
@@ -151,6 +163,9 @@ struct State {
     revs_path: PathBuf,
     /// Why this player's queued achievements were refused, while they wait.
     unlocks_refused: Option<String>,
+    /// No answer to this player's achievements this many times in a row: not before `unlocks_next`.
+    unlocks_tries: u32,
+    unlocks_next: Option<Instant>,
     /// Achievements that can never be stored, for `take_achievement_error`.
     achievement_errors: Vec<AchievementError>,
     /// Goes up each time a player's saves were fetched whole (at launch, after a sign-in).
@@ -227,7 +242,8 @@ impl State {
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 #[serde(default)]
 struct Revs {
-    /// This device's guest, who is `DEVICE` until the platform answers.
+    /// This device's guest as the platform last named them, so what waits for them is found
+    /// offline too.
     guest: Option<String>,
     /// player → slot → rev
     players: HashMap<String, HashMap<String, i64>>,
@@ -235,13 +251,13 @@ struct Revs {
 
 impl Revs {
     fn of(&self, player: &str, slot: &str) -> i64 {
-        let id = if player == DEVICE {
-            self.guest.as_deref().unwrap_or(DEVICE)
-        } else {
-            player
-        };
-        let rev = self.players.get(id).and_then(|s| s.get(slot));
+        let rev = self.players.get(player).and_then(|s| s.get(slot));
         rev.copied().unwrap_or(0)
+    }
+
+    /// Who plays when nobody is signed in: `DEVICE` until the platform answered once.
+    fn guest(&self) -> String {
+        self.guest.clone().unwrap_or_else(|| DEVICE.into())
     }
 }
 
@@ -687,7 +703,9 @@ fn keep_save(s: &mut State, merge: Option<Merge>, mut new: KeptSave) {
                 new.data = both;
             }
         }
-        // It takes over the older one's wait.
+        // It takes over the older one's wait, and its revision: `read_save` shows the one that
+        // waits, so that's what this was made from.
+        new.base = old.base;
         new.sent = old.sent;
         new.again = old.again;
         new.tries = old.tries;
@@ -762,7 +780,13 @@ fn write_whole(path: &Path, what: &impl serde::Serialize) {
 /// Keep what a sign-in answer says about the player. Someone else than before: nothing of the
 /// last player's stays, unless they merged into this one (then the saves are this player's too).
 /// Only the worker calls it, together with changing its token. True: someone else, not merged.
-fn signed_in(st: &Mutex<State>, v: &Value, merged: bool, queue: &Path) -> bool {
+fn signed_in(
+    st: &Mutex<State>,
+    v: &Value,
+    merged: bool,
+    queue: &Path,
+    merge: Option<Merge>,
+) -> bool {
     let mut s = lock(st);
     let new = v["player"]["id"].as_str();
     let changed = new.is_some() && s.player_id.is_some() && s.player_id.as_deref() != new;
@@ -796,27 +820,33 @@ fn signed_in(st: &Mutex<State>, v: &Value, merged: bool, queue: &Path) -> bool {
         write_queue(queue, &q);
         if before.as_deref() != Some(id) {
             s.unlocks_refused = None;
-            // This device's guest by its first answer: another one than last time, or the same?
-            let known = before.as_deref() != Some(DEVICE) || s.revs.guest.as_deref() == Some(id);
+            s.unlocks_next = None;
+            s.unlocks_tries = 0;
             if !(changed && !merged) {
-                let mut theirs = false;
-                for k in &mut s.kept {
-                    if Some(&k.player) == before.as_ref() {
-                        k.player = id.to_string();
-                        if changed || !known {
-                            // The rev was the last player's.
-                            k.base = 0;
-                        }
-                        theirs = true;
+                let (theirs, others) = std::mem::take(&mut s.kept)
+                    .into_iter()
+                    .partition(|k| Some(&k.player) == before.as_ref());
+                s.kept = others;
+                for mut k in Vec::<KeptSave>::from_iter(theirs) {
+                    k.player = id.to_string();
+                    // The rev was the last player's.
+                    k.base = 0;
+                    if k.conflict {
+                        s.kept.push(k);
+                        continue;
+                    }
+                    if let Some(old) = s.unsent(&k.slot) {
+                        // The account's own waits here too: neither has seen the other.
+                        (old.fresh, old.base) = (false, 0);
+                    }
+                    let fresh = k.fresh;
+                    let slot = k.slot.clone();
+                    keep_save(&mut s, merge, k);
+                    if let Some(k) = s.unsent(&slot) {
+                        k.fresh = fresh;
                     }
                 }
-                if theirs {
-                    s.write_kept();
-                }
-            }
-            if before.as_deref() == Some(DEVICE) && !known {
-                s.revs.guest = Some(id.to_string());
-                write_whole(&s.revs_path, &s.revs);
+                s.write_kept();
             }
         }
         s.player_id = Some(id.to_string());
@@ -880,10 +910,13 @@ impl Account {
             s.revs = read_json(&revs_path);
             s.revs_path = revs_path;
         }
-        lock(&st).earner = match &cfg.player_token {
-            Some(token) => token_player(token),
-            None => Some(DEVICE.into()),
-        };
+        {
+            let mut s = lock(&st);
+            s.earner = match &cfg.player_token {
+                Some(token) => token_player(token),
+                None => Some(s.revs.guest()),
+            };
+        }
         // Offline: last week's entitlements still unlock.
         if let Some(c) = std::fs::read_to_string(&cache_path)
             .ok()
@@ -950,7 +983,14 @@ impl Account {
                                 c.player_token = v["player_token"].as_str().map(str::to_string);
                             }
                             if c.player_token.is_some() {
-                                signed_in(&shared, &v, false, &ach_path);
+                                signed_in(&shared, &v, false, &ach_path, cfg.merge);
+                                if !stored {
+                                    let mut s = lock(&shared);
+                                    if s.revs.guest != s.player_id {
+                                        s.revs.guest = s.player_id.clone();
+                                        write_whole(&s.revs_path, &s.revs);
+                                    }
+                                }
                                 break;
                             }
                             "sign-in refused".to_string()
@@ -960,7 +1000,8 @@ impl Account {
                         401 if stored => {
                             ended = c.player_token.take().map(|t| why_ended(&t, &v));
                             someone_else = true;
-                            lock(&shared).earner = Some(DEVICE.into());
+                            let mut s = lock(&shared);
+                            s.earner = Some(s.revs.guest());
                             continue;
                         }
                         // Refused, and asking again won't help. 401: the key is missing or revoked.
@@ -1049,7 +1090,8 @@ impl Account {
                                 .as_str()
                                 .map(str::to_string)
                                 .or(c.player_token.take());
-                            someone_else |= signed_in(&shared, &v, v["merged"] == true, &ach_path);
+                            someone_else |=
+                                signed_in(&shared, &v, v["merged"] == true, &ach_path, cfg.merge);
                             refused = None;
                         }
                     }
@@ -1057,7 +1099,7 @@ impl Account {
                 lock(&shared).player_token = c.player_token.clone();
                 if lock(&shared).providers.is_none() {
                     if let Ok(v) = c.json("playersMe", &[], None) {
-                        signed_in(&shared, &v, false, &ach_path);
+                        signed_in(&shared, &v, false, &ach_path, cfg.merge);
                     }
                 }
                 refresh(&c, &cfg.game, &shared, &cache_path);
@@ -1108,6 +1150,9 @@ impl Account {
                         Next::Job(job) => job,
                         Next::SendAgain => {
                             send_kept(&c, &cfg, &shared, Round::Timer);
+                            if lock(&shared).unlocks_next.is_some() {
+                                send_achievements(&c, &cfg.game, &shared, &ach_path);
+                            }
                             continue;
                         }
                         Next::Over => break,
@@ -1241,8 +1286,13 @@ impl Account {
                             let out = match c.json("playersLogin", &[], Some(body)) {
                                 Ok(v) if v["ok"] == true => {
                                     c.player_token = v["player_token"].as_str().map(str::to_string);
-                                    let someone_else =
-                                        signed_in(&shared, &v, v["merged"] == true, &ach_path);
+                                    let someone_else = signed_in(
+                                        &shared,
+                                        &v,
+                                        v["merged"] == true,
+                                        &ach_path,
+                                        cfg.merge,
+                                    );
                                     after_login(&c, &cfg, &shared, &cache_path);
                                     sync_achievements(&c, &cfg.game, &shared, &ach_path);
                                     let mut s = lock(&shared);
@@ -1299,7 +1349,7 @@ impl Account {
                         }
                         Job::SignedIn(v, merged) => {
                             c.player_token = v["player_token"].as_str().map(str::to_string);
-                            let someone_else = signed_in(&shared, &v, merged, &ach_path);
+                            let someone_else = signed_in(&shared, &v, merged, &ach_path, cfg.merge);
                             after_login(&c, &cfg, &shared, &cache_path);
                             sync_achievements(&c, &cfg.game, &shared, &ach_path);
                             let mut s = lock(&shared);
@@ -1518,20 +1568,35 @@ impl Account {
     pub fn take_checkout(&self) -> Option<Result<String, String>> {
         lock(&self.st).checkout.take()
     }
-    /// A slot's JSON text as last seen (None if empty or not fetched).
+    /// A slot's JSON text: this player's save that still waits on this device, also without a
+    /// connection (`save_waits`), else as last seen on the platform. None if empty or not fetched.
     pub fn read_save(&self, slot: &str) -> Option<String> {
-        lock(&self.st)
-            .saves
+        let mut s = lock(&self.st);
+        if s.kept_now().any(|k| k.slot == slot) {
+            let k = s.unsent(slot)?;
+            // The game knows of it now: what it writes next takes its place.
+            k.fresh = true;
+            return Some(k.data.to_string()).filter(|t| t != "null");
+        }
+        s.saves
             .get(slot)
             .map(|(_, t)| t.clone())
             .filter(|t| t != "null")
+    }
+    /// Is what `read_save` gives not on the platform yet? For a game that wants to say "Only on
+    /// this device so far".
+    pub fn save_waits(&self, slot: &str) -> bool {
+        let s = lock(&self.st);
+        let waits = s.kept_now().any(|k| k.slot == slot);
+        waits
     }
     /// The slot's revision as last seen (0 = never written).
     pub fn save_rev(&self, slot: &str) -> i64 {
         lock(&self.st).saves.get(slot).map(|(r, _)| *r).unwrap_or(0)
     }
     /// Queue a write of JSON text (it is stored as parsed JSON) to a slot. True: queued, not
-    /// stored yet. If it can't be stored, `take_save_error` says why.
+    /// stored yet. If it can't be stored, `take_save_error` says why. If another device saved
+    /// meanwhile, `AccountConfig::merge` combines both; without one this write goes over theirs.
     pub fn write_save(&self, slot: &str, contents: &str) -> bool {
         let (view, player) = {
             let mut s = lock(&self.st);
@@ -1721,10 +1786,11 @@ fn write_queue(path: &Path, q: &[QueuedAchievement]) {
 
 /// Send this player's queued achievements in order. Answered ones leave the queue, an id the
 /// game doesn't define too (it won't start working by retrying). A network failure keeps the rest
-/// for later, and so does a refusal because of who's signed in, until they sign in again or
-/// something else is sent.
+/// for later, by the same growing pauses as a save (`unlocks_next`); a refusal because of who's
+/// signed in, until they sign in again or something else is sent.
 fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
-    if c.player_token.is_none() {
+    let early = lock(st).unlocks_next.is_some_and(|t| t > Instant::now());
+    if c.player_token.is_none() || early {
         return;
     }
     loop {
@@ -1734,6 +1800,7 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
             q.find(|a| a.player.is_some() && a.player == s.player_id)
         };
         let Some(a) = next else {
+            lock(st).unlocks_next = None;
             return;
         };
         let mut body = json!({ "at": a.at });
@@ -1747,12 +1814,17 @@ fn send_achievements(c: &Client, game: &str, st: &Mutex<State>, path: &Path) {
             Some(body),
         );
         if reply.unsure() {
+            let mut s = lock(st);
+            s.unlocks_refused = Some(TRYING_AGAIN.into());
+            s.unlocks_tries += 1;
+            s.unlocks_next = Some(Instant::now() + pause(s.unlocks_tries, 120, reply.wait));
             return;
         }
         let (status, v) = (reply.status, reply.body);
         let ok = v["ok"] == true;
         let (code, message) = refusal(&v);
         let mut s = lock(st);
+        (s.unlocks_tries, s.unlocks_next) = (0, None);
         if !ok && waits(status, &code) {
             s.unlocks_refused = Some(waiting_words(status, &message));
             return;
@@ -1956,7 +2028,7 @@ fn say(s: &mut State, slot: &str, problem: Option<(String, String)>) {
 
 enum Next {
     Job(Job),
-    /// A save that couldn't be sent is due again.
+    /// A save or an achievement that couldn't be sent is due again.
     SendAgain,
     Over,
 }
@@ -1969,7 +2041,8 @@ fn next_job(rx: &Receiver<Job>, later: &mut VecDeque<Job>, st: &Mutex<State>) ->
     let next = {
         let s = lock(st);
         let again = s.kept_now().filter(|k| k.again);
-        again.map(|k| k.next.unwrap_or_else(Instant::now)).min()
+        let saves = again.map(|k| k.next.unwrap_or_else(Instant::now));
+        saves.chain(s.unlocks_next).min()
     };
     let got = match next {
         Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
@@ -2028,17 +2101,17 @@ fn write_save(
                 Put::No(reply) => Err(refusal(&reply.body)),
             });
         };
-        let old = s.unsent(slot).map(|k| (k.base, k.again && !k.due()));
+        let old = s.unsent(slot).map(|k| k.again && !k.due());
         let base = if view < s.view || unseen.is_some() {
             // It never saw what the platform has: a conflict to merge.
-            old.map_or(0, |(base, _)| base)
+            0
         } else {
             let seen = s.saves.get(slot).map(|(rev, _)| *rev);
             seen.unwrap_or_else(|| s.revs.of(&me, slot))
         };
         let new = KeptSave::new(slot, data, base, me, String::new());
         keep_save(&mut s, cfg.merge, new);
-        if matches!(old, Some((_, true))) {
+        if old == Some(true) {
             // This slot is waiting to be sent again: the newest goes then.
             s.pending = s.pending.saturating_sub(1);
             return;
@@ -3597,6 +3670,151 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    #[test]
+    fn an_offline_start_shows_the_save_that_waits() {
+        for merge in [None, Some(merge_objects as Merge)] {
+            let dir = new_dir("shows");
+            let cloud = Cloud::default();
+            let (up, down) = (partii(cloud.clone(), false), Arc::new(Mutex::new(false)));
+            let broken = down.clone();
+            let (edge, _) = fake(move |call, token, body| {
+                if call.starts_with("PUT") && *broken.lock().unwrap() {
+                    return no(500, "internal");
+                }
+                up(call, token, body)
+            });
+            // This device's guest: saved, then a save that Partii couldn't take.
+            let a = play(&dir, &edge, None, merge);
+            a.write_save("progress", r#"{"level":1}"#);
+            until("saved", || a.pending_writes() == 0);
+            assert!(!a.save_waits("progress"));
+            *down.lock().unwrap() = true;
+            a.write_save("progress", r#"{"level":2,"key":1}"#);
+            refusal_of(&a);
+            assert_eq!(
+                a.read_save("progress").as_deref(),
+                Some(r#"{"key":1,"level":2}"#)
+            );
+            assert!(a.save_waits("progress"));
+            drop(a);
+
+            // Offline: the game sees it, and says so. It plays on from there, and uses the key up.
+            let a = launch(&dir, OFFLINE, None);
+            assert_eq!(
+                a.read_save("progress").as_deref(),
+                Some(r#"{"key":1,"level":2}"#)
+            );
+            assert!(a.save_waits("progress") && !a.save_waits("other"));
+            assert_eq!(a.pending_writes(), 1);
+            a.write_save("progress", r#"{"level":3}"#);
+            until("kept", || {
+                a.read_save("progress").as_deref() == Some(r#"{"level":3}"#)
+            });
+            assert_eq!(a.pending_writes(), 1);
+            drop(a);
+
+            // Another player on this device sees nothing of it.
+            let b = launch(&dir, OFFLINE, Some(token_for("p_ada")));
+            assert_eq!((b.read_save("progress"), b.pending_writes()), (None, 0));
+            assert!(!b.save_waits("progress"));
+            drop(b);
+
+            *down.lock().unwrap() = false;
+            let a = play(&dir, &edge, None, merge);
+            assert_eq!((a.pending_writes(), a.error()), (0, None));
+            assert_eq!((a.take_save_error(), a.take_save_conflict()), (None, None));
+            assert!(!a.save_waits("progress"));
+            assert_eq!(
+                cloud.lock().unwrap()["p_guest/progress"],
+                (2, json!({"level":3}))
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn what_the_game_makes_of_a_waiting_save_keeps_its_revision() {
+        // Sam's save waits since revision 1, and another device saved revision 2, which this one
+        // fetched. The game plays on from the waiting save: still no reason to write over theirs.
+        let dir = new_dir("lineage");
+        let (cloud, refused) = (Cloud::default(), Refused::default());
+        let (edge, _) = refusing(cloud.clone(), false, refused.clone());
+        let a = play(&dir, &edge, Some("pt_sam"), None);
+        a.write_save("progress", r#"{"level":1}"#);
+        until("saved", || a.pending_writes() == 0);
+        refuse(&refused, 500, "internal");
+        a.write_save("progress", r#"{"level":2}"#);
+        refusal_of(&a);
+        drop(a);
+        put(&cloud, "p_sam/progress", 2, json!({"level":7}));
+        let a = play(&dir, &edge, Some("pt_sam"), None);
+        assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":2}"#));
+        a.write_save("progress", r#"{"level":3}"#);
+        until("kept", || {
+            a.read_save("progress").as_deref() == Some(r#"{"level":3}"#)
+        });
+        refused.lock().unwrap().clear();
+        until("answered", || a.pending_writes() == 0);
+        assert_eq!(
+            cloud.lock().unwrap()["p_sam/progress"].1,
+            json!({"level":7})
+        );
+        assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":7}"#));
+        assert_eq!(a.take_save_conflict().unwrap().contents, r#"{"level":3}"#);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_guests_and_an_accounts_waiting_saves_become_one() {
+        // Ada has a save waiting on this device; so has the guest, who then joins Ada.
+        let dir = new_dir("become-one");
+        let (cloud, refused) = (Cloud::default(), Refused::default());
+        let (edge, _) = refusing(cloud.clone(), true, refused.clone());
+        for token in ["pt_ada", "pt_guest"] {
+            let mut refused = refused.lock().unwrap();
+            refused.insert(token.into(), (403, "banned"));
+        }
+        let merge = Some(merge_objects as Merge);
+        let a = play(&dir, &edge, Some("pt_ada"), merge);
+        a.write_save("progress", r#"{"ada":1}"#);
+        refusal_of(&a);
+        drop(a);
+        let g = play(&dir, &edge, None, merge);
+        g.write_save("progress", r#"{"guest":1}"#);
+        refusal_of(&g);
+        refused.lock().unwrap().clear();
+        g.login("email", json!({}));
+        until("login", || g.take_login() == Some(Ok(())));
+        assert_eq!(g.pending_writes(), 0);
+        assert_eq!(
+            cloud.lock().unwrap()["p_ada/progress"].1,
+            json!({"ada":1,"guest":1})
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_achievement_without_an_answer_is_sent_again_by_itself() {
+        let dir = new_dir("unlock-again");
+        let (cloud, refused) = (Cloud::default(), Refused::default());
+        let (edge, seen) = refusing(cloud.clone(), false, refused.clone());
+        let a = play(&dir, &edge, Some("pt_sam"), None);
+        refuse(&refused, 500, "internal");
+        for id in ["first", "second", "third"] {
+            a.unlock_achievement(id);
+        }
+        until("waits", || a.error().as_deref() == Some(TRYING));
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        // One question for all of them, not one each.
+        assert_eq!(count(&seen, "POST /v1/games/g/achievements/"), 1);
+        refused.lock().unwrap().clear();
+        until("sent", || cloud.lock().unwrap().len() == 3);
+        until("said", || a.error().is_none());
+        assert_eq!(a.take_unlocked(), ["first", "second", "third"]);
+        assert!(!dir.join("partii-achievements-g.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
