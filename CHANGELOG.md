@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.4.1 (not published yet)
+## 0.4.1 (2026-12-25)
 
-`partii-account` and `bevy_partii`. Nothing has to change in your game, except perhaps one call if you use `take_save_conflict` (below).
+`partii-account` and `bevy_partii`.
+
+**If your game uses `take_save_conflict`, look at one thing before you update:** when the player keeps the other save, call `save_conflict_done`, or they're asked again at every start. In 0.4.0 the next save of that slot ended the question by itself; now only your game does. Every other game needs no change.
 
 - `partii-account`: **a sign-in can come with a note for the player.** Somebody signs in, and the player they had here stays a player of its own: the new `take_kept` says so once, after `take_login` gave `Ok`. `message` is ready to show; `why` is a short word such as "signin" or "family", and there may be new ones, so don't match on every one. `take_login` is as it was.
 
