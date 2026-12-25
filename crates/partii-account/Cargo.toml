@@ -1,7 +1,7 @@
 [package]
 name = "partii-account"
 description = "The player's partii account inside a game: guest sign-in per device, entitlements cached for offline play, cloud saves with conflict merging, checkout, achievements and analytics."
-version = "0.4.0"
+version = "0.4.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

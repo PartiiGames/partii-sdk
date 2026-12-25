@@ -393,6 +393,8 @@ impl std::ops::Deref for PartiiAccount {
 pub struct AchievementUnlocked(pub String);
 
 /// The player is someone else now, and why: on `SignInEnded`, show "You've been signed out. Sign in again."
+/// On `SignedIn`, `PartiiAccount::take_kept` may have a sentence for the player: the one they had here
+/// stays a player of its own.
 #[cfg(feature = "account")]
 #[derive(Message, Debug, Clone, Copy)]
 pub struct PlayerChanged(pub partii_account::PlayerChange);

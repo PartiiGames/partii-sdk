@@ -2,11 +2,24 @@
 
 ## 0.4.1 (not published yet)
 
-`bevy_partii` only.
+`partii-account` and `bevy_partii`. Nothing has to change in your game, except perhaps one call if you use `take_save_conflict` (below).
 
+- `partii-account`: **a sign-in can come with a note for the player.** Somebody signs in, and the player they had here stays a player of its own: the new `take_kept` says so once, after `take_login` gave `Ok`. `message` is ready to show; `why` is a short word such as "signin" or "family", and there may be new ones, so don't match on every one. `take_login` is as it was.
+
+  ```rust
+  if let Some(Ok(())) = acct.take_login() {
+      match acct.take_kept() {
+          Some(kept) => show(&kept.message),
+          None => show("You're signed in."),
+      }
+  }
+  ```
+
+  Any way of signing in fills it: `login`, `steam_browser_login`, and a start from the Partii launcher (look once `ready()` is true).
+- `partii-account`: **the game can go on saving while the player chooses.** Ask which of two saves to keep whenever it suits: what `take_save_conflict` gave you stays on the device, whatever the game saves in that slot meanwhile, until you write it back or call `save_conflict_done`. **So call `save_conflict_done` when the player picks the other one**, or after you combined both yourself; without it the game is given the save again at its next start.
 - `bevy_partii`: **the plugin sets up saves.** `PartiiPlugin::new(…).account(…).saves(Saves::slots([…]).merge(…).last_write_wins([…]))`, as the last step, sets `slots`, `merge` and `last_write_wins` of the account. New example: `cargo run -p bevy_partii --example saves`.
 
-## 0.4.0 (not published yet)
+## 0.4.0 (2026-12-25)
 
 **Before you update, look at three things in your game:**
 
@@ -45,7 +58,7 @@ It compiles as it is, unless you write out every field of `AccountConfig` (add `
   - A save is dropped only when Partii itself says that it can never be stored (over 2 MB, a bad slot name, a slot only the game's server writes); `take_save_error` says why. Any other answer may come from something on the way, and the save waits.
   - One that ran out of time six times in a row is too much for the connection: `take_save_error` says "too_slow", and it's sent again at the next start, sign-in or `refresh`, not by itself all the time.
 - `partii-account`: **the last copy of each save Partii had is on the device**, so `read_save` works without a connection. It gives the save that still waits, if there is one; the new `save_waits` says that it isn't on Partii yet.
-- `partii-account`: **two devices.** A save keeps the revision whose content the game was given. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays and `take_save_conflict` gives you this device's. It's kept until the game writes the slot again or calls the new `save_conflict_done`. Written again as it is, it goes over the other one: that's the player's choice. (A save that never had to wait, made from what the game read, still goes over a newer one of another device when there's no merge, as before: set one.)
+- `partii-account`: **two devices.** A save keeps the revision whose content the game was given. If that's still the newest, it's stored. If not, your `merge` combines both; without a merge the other device's stays and `take_save_conflict` gives you this device's. It's kept until the game writes the slot again or calls the new `save_conflict_done`. Don't autosave the slot while you ask the player which one to keep: that write counts as the answer. Written again as it is, it goes over the other one: that's the player's choice. (A save that never had to wait, made from what the game read, still goes over a newer one of another device when there's no merge, as before: set one.)
 - `partii-account`: **the files on the device.** One file per player and slot, whole or not at all, that only the user of the device can read. Two running copies of a game don't take each other's away. If the disk is full, `take_save_error` says "not_kept" while the save is only in memory. A damaged one is put aside and costs that one save: "damaged".
 - `partii-account`: saves of someone who hasn't played on the device for 90 days are removed from it (after a second look a week later, in case the clock was wrong). New: `forget_player` removes what the device keeps of the player at once, for a sign-out on a device that others use.
 - `partii-account`: a slot that isn't in `AccountConfig::slots` is fetched after its first `read_save`; `take_save_changed` names it when something is there.

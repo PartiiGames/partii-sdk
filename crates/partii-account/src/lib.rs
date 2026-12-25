@@ -153,6 +153,8 @@ struct State {
     /// Sign-in providers linked to the player ("device" alone: a guest).
     providers: Option<Vec<String>>,
     login: Option<Result<(), String>>,
+    /// What the last sign-in said of the player who was here, for `take_kept`.
+    stays_apart: Option<KeptApart>,
     /// Why the player changed, for `take_player_change`.
     player_change: Option<PlayerChange>,
     /// A "Sign in through Steam" page to open in the browser.
@@ -269,6 +271,18 @@ pub struct AchievementError {
     pub id: String,
     /// The platform's error code ("not_found": the game has no achievement with this id).
     pub code: String,
+    pub message: String,
+}
+
+/// Somebody signed in, and the player they had here stays a player of its own, with what's theirs
+/// (`take_kept`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeptApart {
+    /// Partii's word for the reason: "signin", "family", "both_plus", … There may be new ones: show
+    /// `message`, whatever this is. Empty if Partii gave none.
+    pub why: String,
+    /// For the player, in a sentence or two. Never empty.
     pub message: String,
 }
 
@@ -675,6 +689,23 @@ fn token_of(v: &Value) -> Option<String> {
     token.filter(|t| !t.is_empty()).map(str::to_string)
 }
 
+/// The `kept` of a sign-in's answer. Whatever it looks like, the sign-in went through.
+fn stays_apart(v: &Value) -> Option<KeptApart> {
+    let text = |name: &str| v["kept"][name].as_str().unwrap_or_default().trim();
+    let (why, message) = (text("why"), text("message"));
+    if why.is_empty() && message.is_empty() {
+        return None;
+    }
+    let message = match message {
+        "" => "The player you had here stays a player of its own.",
+        said => said,
+    };
+    Some(KeptApart {
+        why: why.into(),
+        message: message.into(),
+    })
+}
+
 /// The one-time ticket the partii launcher passes a game it starts (PARTII_LAUNCH_TICKET).
 fn launch_ticket() -> Option<String> {
     std::env::var("PARTII_LAUNCH_TICKET")
@@ -927,6 +958,7 @@ impl Account {
                             c.player_token = Some(token);
                             let merged = v["merged"] == true;
                             signed_in(&shared, &v, merged, false, &store, cfg.merge);
+                            lock(&shared).stays_apart = stays_apart(&v);
                             refused = None;
                         }
                     }
@@ -1115,6 +1147,7 @@ impl Account {
                                     let mut s = lock(&shared);
                                     s.moving = None;
                                     s.player_change = Some(PlayerChange::SignedIn);
+                                    s.stays_apart = stays_apart(&v);
                                     Ok(())
                                 }
                                 Ok(v) => Err(v["error"]["message"]
@@ -1177,6 +1210,7 @@ impl Account {
                             let mut s = lock(&shared);
                             s.moving = None;
                             s.player_change = Some(PlayerChange::SignedIn);
+                            s.stays_apart = stays_apart(&v);
                             s.login = Some(Ok(()));
                         }
                     }
@@ -1246,11 +1280,32 @@ impl Account {
         if body.get("game").is_none() {
             body["game"] = json!(self.game);
         }
-        lock(&self.st).login = None;
+        let mut s = lock(&self.st);
+        (s.login, s.stays_apart) = (None, None);
+        drop(s);
         let _ = self.jobs.send(Job::Login(body));
     }
     pub fn take_login(&self) -> Option<Result<(), String>> {
         lock(&self.st).login.take()
+    }
+    /// A sign-in that went through, and the player who was here until then stays a player of its
+    /// own: why, in words to show. Once; it's there when `take_login` says `Ok` (for a start from the
+    /// partii launcher: when `ready` is true). None after most sign-ins; the next one clears it.
+    ///
+    /// ```no_run
+    /// # let acct = partii_account::Account::start(Default::default());
+    /// # fn show(_: &str) {}
+    /// match acct.take_login() {
+    ///     Some(Ok(())) => match acct.take_kept() {
+    ///         Some(kept) => show(&kept.message),
+    ///         None => show("You're signed in."),
+    ///     },
+    ///     Some(Err(why)) => show(&why),
+    ///     None => {} // not answered yet
+    /// }
+    /// ```
+    pub fn take_kept(&self) -> Option<KeptApart> {
+        lock(&self.st).stays_apart.take()
     }
     /// Why the player changed, once, by the time `ready` is true (the newest, if there were more).
     /// None at a plain start, as the guest or as the stored player, and while a banned player stays
@@ -1289,7 +1344,7 @@ impl Account {
     /// the browser; the outcome arrives via `take_login`.
     pub fn steam_browser_login(&self) {
         let mut s = lock(&self.st);
-        s.login = None;
+        (s.login, s.stays_apart) = (None, None);
         s.browser_url = None;
         drop(s);
         let _ = self.jobs.send(Job::SteamBrowser(self.jobs.clone()));
@@ -1458,6 +1513,7 @@ impl Account {
     /// meanwhile, `AccountConfig::merge` combines both. Without one this write goes over theirs if
     /// it was made from what the game read; if it had to wait, or the game never read the slot,
     /// theirs stays and `take_save_conflict` has this one.
+    /// The game may go on saving the slot while you ask the player which of the two to keep.
     ///
     /// So read a slot first (`read_save` has an example). One the game only ever writes, like its
     /// settings, goes into `AccountConfig::last_write_wins`; else its saves stop being stored as soon
@@ -1526,9 +1582,9 @@ impl Account {
     }
     /// A save of this device that lost to another one of the same slot, for a game without a `merge`:
     /// the other one stayed (`read_save`), and this is yours, once per run. It's kept on this
-    /// device, the newest per slot, until the game writes the slot again or says that it's done with
-    /// it (`save_conflict_done`); closed before that, the game gets it again the next time. To use
-    /// yours after all, write it as it is:
+    /// device, the newest per slot, whatever else the game saves there meanwhile, until the player
+    /// chose: write yours back as it is, or say that you're done with it (`save_conflict_done`).
+    /// Closed before that, the game gets it again the next time.
     ///
     /// ```no_run
     /// # let acct = partii_account::Account::start(Default::default());
@@ -1553,8 +1609,9 @@ impl Account {
         })
     }
 
-    /// The game has what it needs of `take_save_conflict`'s save (the player chose the other one):
-    /// it goes from this device.
+    /// The game has what it needs of `take_save_conflict`'s save (the player chose the other one, or
+    /// the game combined both): it goes from this device. Without this call the game gets it again
+    /// at its next start.
     pub fn save_conflict_done(&self, slot: &str) {
         lock(&self.st).conflict_done(slot);
     }
@@ -1575,6 +1632,7 @@ impl Account {
             s.asked.clear();
             s.changed.clear();
             s.save_errors.clear();
+            s.stays_apart = None;
             s.achieved.clear();
             s.owns = None;
             s.unlocks.retain(|a| a.player.as_deref() != Some(&me));
@@ -4771,7 +4829,185 @@ mod tests {
         assert_eq!(a.take_save_conflict().unwrap().contents, r#"{"level":3}"#);
         a.write_save("progress", r#"{"level":5}"#);
         until("saved", || a.pending_writes() == 0);
+        a.save_conflict_done("progress");
         until("gone", || kept_on_disk(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn autosaving_while_the_player_chooses_keeps_both() {
+        // As the game wrote it, and as a game that read and wrote the JSON anew has it.
+        for mine_again in [
+            r#"{"level":9,"hat":"red"}"#,
+            r#"{ "hat": "red", "level": 9.0 }"#,
+        ] {
+            for restart in [false, true] {
+                let dir = new_dir("choosing");
+                let cloud = Cloud::default();
+                let (edge, _) = fake(partii(cloud.clone(), false));
+                let a = launch(&dir, OFFLINE, None);
+                a.write_save("progress", r#"{"level":9,"hat":"red"}"#);
+                a.files_done();
+                drop(a);
+                put(&cloud, "p_guest/progress", 5, json!({"level":5}));
+                let mut a = play(&dir, &edge, None, None);
+                until("answered", || a.pending_writes() == 0);
+                assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":5}"#));
+                let mine = a.take_save_conflict().unwrap();
+                assert_eq!(mine.contents, r#"{"level":9,"hat":"red"}"#);
+                // The question is on the screen, and the game goes on saving.
+                for level in [5, 6, 7] {
+                    a.write_save("progress", &json!({ "level": level }).to_string());
+                    until("saved", || a.pending_writes() == 0);
+                }
+                assert_eq!(a.take_save_conflict(), None);
+                if restart {
+                    a.files_done();
+                    drop(a);
+                    a = play(&dir, &edge, None, None);
+                    assert_eq!(a.take_save_conflict(), Some(mine));
+                }
+                a.write_save("progress", mine_again);
+                until("saved", || a.pending_writes() == 0);
+                let there = cloud.lock().unwrap()["p_guest/progress"].1.clone();
+                assert_eq!(there["level"].as_f64(), Some(9.0));
+                assert_eq!((a.take_save_error(), a.take_save_conflict()), (None, None));
+                until("gone", || kept_on_disk(&dir).is_empty());
+                drop(a);
+                let a = play(&dir, &edge, None, None);
+                assert_eq!(a.take_save_conflict(), None);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// Partii, with this `kept` in the answer to every sign-in (none: null).
+    fn keeping(
+        kept: Arc<Mutex<Value>>,
+    ) -> impl Fn(&str, &str, &Value) -> (u16, Value) + Send + 'static {
+        let rest = partii(Cloud::default(), false);
+        move |call, token, body| match call {
+            "POST /v1/players/login" => {
+                if body["code"] == "wrong" {
+                    return no(400, "bad_code");
+                }
+                let (status, mut v) = rest(call, token, body);
+                let kept = kept.lock().unwrap().clone();
+                if !kept.is_null() {
+                    v["guest_kept"] = json!(true);
+                    v["kept"] = kept;
+                }
+                (status, v)
+            }
+            "POST /v1/players/steam/openid/start" => (
+                200,
+                json!({ "ok": true, "url": "http://127.0.0.1:9/x", "poll": "x" }),
+            ),
+            "POST /v1/players/steam/openid/poll" => {
+                let mut v = json!({ "ok": true, "status": "done", "player_token": "pt_ada", "merged": false,
+                    "player": { "id": "p_ada", "providers": ["steam"] } });
+                v["kept"] = kept.lock().unwrap().clone();
+                (200, v)
+            }
+            _ => rest(call, token, body),
+        }
+    }
+
+    #[test]
+    fn a_sign_in_says_that_the_other_player_stays_apart() {
+        let dir = new_dir("apart");
+        let kept = Arc::new(Mutex::new(Value::Null));
+        let (edge, _) = fake(keeping(kept.clone()));
+        let a = play(&dir, &edge, None, None);
+        assert_eq!(a.take_kept(), None);
+        let sign_in = |answer: Value| {
+            *kept.lock().unwrap() = answer;
+            a.login("email", json!({ "email": "ada@example.com", "code": "1" }));
+            until("login", || a.take_login() == Some(Ok(())));
+        };
+        let got = || a.take_kept().map(|k| (k.why, k.message));
+        let some = |why: &str, message: &str| Some((why.to_string(), message.to_string()));
+
+        // Once.
+        sign_in(json!({ "why": "signin", "message": "The other player stays its own." }));
+        assert_eq!(got(), some("signin", "The other player stays its own."));
+        assert_eq!(got(), None);
+        // A reason nobody has heard of, with more in it: handed on.
+        sign_in(json!({ "why": "moon_phase", "message": "Not today.", "ticket": { "a": [1] } }));
+        assert_eq!(got(), some("moon_phase", "Not today."));
+        // Not read: the next sign-in clears it at once, whether it works or not.
+        sign_in(json!({ "why": "family", "message": "Stays here." }));
+        a.login("email", json!({ "code": "wrong" }));
+        assert_eq!(got(), None);
+        until("refused", || matches!(a.take_login(), Some(Err(_))));
+        assert_eq!(got(), None);
+        sign_in(json!({ "why": "family", "message": "Stays here." }));
+        sign_in(Value::Null);
+        assert_eq!(got(), None);
+        // Half of it, or something else altogether: the sign-in stands.
+        let words = "The player you had here stays a player of its own.";
+        sign_in(json!({ "why": "signin" }));
+        assert_eq!(got(), some("signin", words));
+        sign_in(json!({ "why": 7, "message": "Stays here." }));
+        assert_eq!(got(), some("", "Stays here."));
+        for odd in [
+            json!({}),
+            json!("signin"),
+            json!([1]),
+            json!(true),
+            json!({ "message": null }),
+        ] {
+            sign_in(odd);
+            assert_eq!(got(), None);
+        }
+        // Nor for whoever plays after a sign-out.
+        sign_in(json!({ "why": "family", "message": "Stays here." }));
+        a.forget_player();
+        assert_eq!(got(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn so_does_a_sign_in_in_the_browser() {
+        let dir = new_dir("apart-web");
+        let kept = Arc::new(Mutex::new(json!({ "why": "signin", "message": "Stays." })));
+        let (edge, _) = fake(keeping(kept.clone()));
+        let a = play(&dir, &edge, None, None);
+        a.steam_browser_login();
+        until("login", || a.take_login() == Some(Ok(())));
+        assert_eq!(a.take_kept().unwrap().message, "Stays.");
+        a.login("steam", json!({ "ticket": "00" }));
+        until("login", || a.take_login() == Some(Ok(())));
+        // Not read, and the browser again.
+        a.steam_browser_login();
+        assert_eq!(a.take_kept(), None);
+        *kept.lock().unwrap() = Value::Null;
+        until("login", || a.take_login() == Some(Ok(())));
+        assert_eq!(a.take_kept(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The launcher's ticket is in the environment, which is the whole process's: in one of its own.
+    #[test]
+    fn so_does_a_start_from_the_launcher() {
+        if std::env::var("PARTII_LAUNCH_TICKET").is_err() {
+            let me = std::env::current_exe().unwrap();
+            let done = std::process::Command::new(me)
+                .args(["--exact", "tests::so_does_a_start_from_the_launcher"])
+                .env("PARTII_LAUNCH_TICKET", "lt_x")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = new_dir("apart-launch");
+        let kept = Arc::new(Mutex::new(json!({ "why": "family", "message": "Stays." })));
+        let (edge, _) = fake(keeping(kept));
+        let a = play(&dir, &edge, None, None);
+        assert_eq!(a.player_id().as_deref(), Some("p_ada"));
+        assert_eq!(a.take_kept().unwrap().why, "family");
+        assert_eq!((a.take_kept(), a.take_login()), (None, None));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

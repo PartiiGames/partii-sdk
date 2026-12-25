@@ -59,8 +59,8 @@ pub(crate) struct KeptSave {
     /// before it's sent.
     #[serde(default)]
     pub unseen: Option<Box<KeptSave>>,
-    /// `take_save_conflict` gave it in this run. It stays until the game wrote the slot again, or
-    /// said it's done with it.
+    /// `take_save_conflict` gave it in this run. It stays until the game wrote it back, or said it's
+    /// done with it.
     #[serde(skip)]
     pub taken: bool,
     /// The game knows of it: it wrote it in this run, or read it.
@@ -291,9 +291,12 @@ impl State {
         // Taken from `take_save_conflict` and written again: over what's there.
         let chosen = moving.is_none() && {
             let me = self.me();
+            // A game that read the JSON and wrote it anew has the same save.
+            let print = |text: &str| serde_json::from_str(text).ok().map(|v| print_of(&v));
             self.kept
                 .iter()
-                .any(|k| k.taken && k.player == me && k.slot == slot && k.data == text)
+                .filter(|k| k.taken && k.player == me && k.slot == slot)
+                .any(|k| k.data == text || print(&k.data) == print(text))
         };
         if chosen {
             let rev = self.saves.get(slot).map_or(0, |(rev, _)| *rev);
@@ -367,8 +370,8 @@ impl State {
         }
         self.kept.push(new);
         self.mark(&me, slot, Kind::Wait);
-        if moving.is_none() {
-            // The game had the one that lost, and has written the slot since.
+        if chosen {
+            // Anything else the game saves meanwhile is no answer: the player may still be asked.
             self.conflict_done(slot);
         }
     }
