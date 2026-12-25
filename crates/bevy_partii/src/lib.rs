@@ -26,7 +26,8 @@
 //!   on partii-host; frames arrive as [`SeatMessage`]s.
 //! - **[`PartiiAccount`]** (feature `account`): guest sign-in, ownership,
 //!   saves, checkout and achievements; new unlocks arrive as
-//!   [`AchievementUnlocked`] messages, and why the player changed as [`PlayerChanged`].
+//!   [`AchievementUnlocked`] messages, and why the player changed, or was signed out, as
+//!   [`PlayerChanged`].
 //!   [`Saves`] names the save slots and how two devices' saves are merged.
 
 use bevy_app::{App, Plugin, PreUpdate};
@@ -393,6 +394,8 @@ impl std::ops::Deref for PartiiAccount {
 pub struct AchievementUnlocked(pub String);
 
 /// The player is someone else now, and why: on `SignInEnded`, show "You've been signed out. Sign in again."
+/// It also comes in the middle of a game, when their sign-in ends: then `PartiiAccount::signed_out` stays
+/// true until somebody signs in, and what the game saves waits on this device for the same player.
 /// On `SignedIn`, `PartiiAccount::take_kept` may have a sentence for the player: the one they had here
 /// stays a player of its own.
 #[cfg(feature = "account")]

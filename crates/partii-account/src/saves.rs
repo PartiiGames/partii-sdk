@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use partii_client::Client;
 use serde_json::{json, Value};
 
-use crate::{call, lock, log_once, pause, refusal, waiting_words, waits, AccountConfig, Merge};
+use crate::{ask, lock, log_once, pause, refusal, waiting_words, waits, AccountConfig, Merge};
 use crate::{QueuedAchievement, Reply, State, NO_ANSWER, TRYING_AGAIN};
 
 /// A write the platform doesn't have.
@@ -40,6 +40,9 @@ pub(crate) struct KeptSave {
     /// No answer, or Partii was down or busy: it's sent again by itself. Else it waits for a sign-in.
     #[serde(default)]
     pub again: bool,
+    /// When the game wrote it, by this device's clock (ms). None: an older version did.
+    #[serde(default)]
+    pub at: Option<u64>,
     /// Another device's save stayed; this one is for `take_save_conflict`, never sent.
     #[serde(default)]
     pub conflict: bool,
@@ -311,6 +314,7 @@ impl State {
             player: me.clone(),
             why: String::new(),
             again: false,
+            at: Some(crate::now_ms()),
             conflict: false,
             sent: Vec::new(),
             unread: !self.given.contains_key(slot),
@@ -615,8 +619,9 @@ fn put_save(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, k: &KeptSave) ->
             Ok(data) => data,
             Err(e) => return Put::No(Reply::error(400, "bad_request", e.to_string())),
         };
-        let reply = call(
+        let reply = ask(
             c,
+            st,
             "savesPut",
             &[("game", game), ("slot", k.slot.as_str())],
             Some(json!({ "base_rev": base, "data": data })),
@@ -1137,6 +1142,54 @@ impl Store {
         let _ = write_whole(&self.dir.join("guest"), &text);
     }
 
+    /// The account this device alone signs in as, if it isn't a guest.
+    pub(crate) fn account(&self) -> Option<String> {
+        self.names("account").pop()
+    }
+
+    pub(crate) fn set_account(&self, id: Option<&str>) {
+        if self.account().as_deref() != id {
+            self.set_names("account", id.as_slice());
+        }
+    }
+
+    /// Players whose progress is only their own: every account that played here, and guests who were
+    /// signed out. What waits for them is never handed on to whoever this device plays as next.
+    /// (A list that can't be read may have had them on it.)
+    pub(crate) fn is_apart(&self, id: &str) -> bool {
+        match Store::read(&self.dir.join("apart")) {
+            Ok(text) if text.starts_with(GONE) => false,
+            Ok(text) => checked(&text).is_none_or(|all| all.lines().any(|a| a == id)),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    pub(crate) fn set_apart(&self, id: &str) {
+        if self.is_apart(id) {
+            return;
+        }
+        let _one = self.locked(GAME_WAIT);
+        let mut all = self.names("apart");
+        all.push(id.to_string());
+        self.set_names("apart", &all);
+    }
+
+    fn names(&self, file: &str) -> Vec<String> {
+        let text = Store::read(&self.dir.join(file)).unwrap_or_default();
+        let names = checked(&text).unwrap_or_default().lines();
+        names.map(str::to_string).collect()
+    }
+
+    fn set_names<T: AsRef<str>>(&self, file: &str, names: &[T]) {
+        let path = self.dir.join(file);
+        if names.is_empty() {
+            return remove(&path);
+        }
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        // (On a full disk the older list stays: better than none.)
+        let _ = replace(&path, &with_sum(&names.join("\n")));
+    }
+
     /// The achievements that wait, everyone's.
     pub(crate) fn queue(&self) -> Vec<QueuedAchievement> {
         crate::read_queue(&self.queue)
@@ -1189,7 +1242,7 @@ impl Store {
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
             let end = name.rsplit('.').next().unwrap_or("");
-            if name == "lock" || name == "guest" {
+            if ["lock", "guest", "account", "apart"].contains(&name.as_str()) {
                 continue;
             }
             if end == "due" {
@@ -1237,6 +1290,14 @@ impl Store {
         let _ = self.write_queue(others);
         if self.guest().as_deref() == Some(player) {
             remove(&self.dir.join("guest"));
+        }
+        if self.account().as_deref() == Some(player) {
+            remove(&self.dir.join("account"));
+        }
+        let mut apart = self.names("apart");
+        if apart.iter().any(|id| id == player) {
+            apart.retain(|id| id != player);
+            self.set_names("apart", &apart);
         }
         let theirs = format!("{:016x}-", hash_of(player.as_bytes()));
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {

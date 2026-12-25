@@ -32,7 +32,7 @@ pub enum BuyStatus {
     Cancelled,
     /// The payment went through but the item couldn't be added (its Pops are in the player's wallet).
     Failed(String),
-    /// No answer in time (or the sheet was signed in as another account).
+    /// No answer in time (or the sheet was signed in as another account, or this player was signed out).
     TimedOut,
 }
 
@@ -187,13 +187,37 @@ pub fn poll_buy_following(
     until: Instant,
     wait: &dyn Fn(Duration),
 ) -> (BuyStatus, Option<String>) {
+    let mut ask = || {
+        let v = c.json("playersBuyStatus", &[("purchase_id", purchase_id)], None);
+        Asked::Got(v.ok())
+    };
+    poll_with(&mut ask, until, wait)
+}
+
+/// One question of `poll_with`.
+pub(crate) enum Asked {
+    /// The answer, if one came.
+    Got(Option<serde_json::Value>),
+    /// The buyer's session is over: no use asking again.
+    Over,
+}
+
+pub(crate) fn poll_with(
+    ask: &mut dyn FnMut() -> Asked,
+    until: Instant,
+    wait: &dyn Fn(Duration),
+) -> (BuyStatus, Option<String>) {
     let mut moved = None;
     loop {
-        if let Ok(v) = c.json("playersBuyStatus", &[("purchase_id", purchase_id)], None) {
-            moved = moved_to(&v).or(moved);
-            if let Some(s) = outcome_of(&v) {
-                return (s, moved);
+        match ask() {
+            Asked::Got(Some(v)) => {
+                moved = moved_to(&v).or(moved);
+                if let Some(s) = outcome_of(&v) {
+                    return (s, moved);
+                }
             }
+            Asked::Got(None) => {}
+            Asked::Over => return (BuyStatus::TimedOut, moved),
         }
         if Instant::now() >= until {
             return (BuyStatus::TimedOut, moved);

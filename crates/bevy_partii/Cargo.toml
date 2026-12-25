@@ -32,3 +32,7 @@ required-features = ["account"]
 [[test]]
 name = "saves"
 required-features = ["account"]
+
+[[test]]
+name = "signed_out"
+required-features = ["account"]

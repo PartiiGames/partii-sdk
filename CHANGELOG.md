@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.2 (not released)
+
+`partii-account` and `bevy_partii`. No game has to change anything to update; what differs is only what happens once a sign-in has ended.
+
+- `partii-account`: **signed out in the middle of a game.** The player signs out everywhere from another device while your game runs on this one. The kit now notices with the first call that's refused for it, and then sends nothing more as that player, instead of being refused with every save. If the sign-in may only have run out, it asks once whether this device is still theirs; if so, nobody notices anything.
+  - `take_player_change` says `SignInEnded` (or `PlayerGone`) at that moment, once. Until now it only did at a start. The new `signed_out` stays true until somebody signs in. The kit shows nothing itself:
+
+    ```rust
+    if acct.take_player_change() == Some(PlayerChange::SignInEnded) {
+        show("You've been signed out. Sign in again to keep your progress.");
+    }
+    ```
+  - `is_guest` says true, `player_token` and `client` are None, and `error` says why. `player_id` and `read_save` stay the player's: the game goes on.
+  - What the game saves and unlocks waits on this device, as before, and goes up when the same player signs in again. If their account has a newer save by then, it's the usual conflict: your `merge`, or `take_save_conflict`.
+  - `watch_purchase` and `buy` stop asking, instead of going on to their end.
+- `partii-account`: **a start after a sign-out.** A game that starts without a token, on a device that was signed out of its account meanwhile, plays as a new guest. `take_player_change` says `SignInEnded` at that start, and what the account saved and unlocked waits for the account.
+  - A guest's still go along when they join an account, and when Partii says that the new guest takes the old one's place (it was away too long). After a guest was deleted they don't.
+- `partii-account`: signing in after a sign-out makes this device the account's again, so the next start needs no sign-in.
+- `partii-account`: `SaveConflict::written_at`: when the game wrote the save that lost, by this device's clock.
+- `partii-account`: the docs of `write_save` say what `true` means: the kit has it. `save_waits` says whether Partii does.
+- `bevy_partii`: `PlayerChanged` comes in the middle of a game too.
+
+**What a game notices that only updates the version:** a game that shows `take_player_change` (or the Bevy message `PlayerChanged`) shows its "You've been signed out" also in the middle of a game. One that reads a saved token from `player_token` finds None there while signed out. `is_guest` turns to true then, so a "Sign in" button that goes by it appears.
+
 ## 0.4.1 (2026-12-25)
 
 `partii-account` and `bevy_partii`.
