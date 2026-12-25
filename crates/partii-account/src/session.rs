@@ -221,18 +221,19 @@ pub(crate) struct Before {
 
 impl Before {
     /// The game's player, whose session is live.
-    pub(crate) fn live(player: Option<String>) -> Before {
+    pub(crate) fn live(player: Option<String>, store: &Store) -> Before {
         Before {
+            device: player.is_some() && store.guest() == player,
             player,
             live: true,
             ..Before::default()
         }
     }
 
-    pub(crate) fn sure(player: Option<String>) -> Before {
+    pub(crate) fn sure(player: Option<String>, store: &Store) -> Before {
         Before {
             sure: true,
-            ..Before::live(player)
+            ..Before::live(player, store)
         }
     }
 
@@ -258,7 +259,7 @@ impl Before {
         }
         if self.live {
             let same = v["player"]["id"].as_str() == self.player.as_deref();
-            return was && (along || same);
+            return was && (along || same) || along && self.device;
         }
         along && self.device
     }
@@ -281,7 +282,7 @@ pub(crate) fn to_sign_in(
 ) -> (Client, Before) {
     let player = lock(st).player_id.clone();
     let answer = match live(c, st) {
-        Ok(now) => return (now, Before::live(player)),
+        Ok(now) => return (now, Before::live(player, store)),
         Err(answer) => answer,
     };
     let (guest, asks, spare) = {

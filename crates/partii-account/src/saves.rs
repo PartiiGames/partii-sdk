@@ -1172,6 +1172,36 @@ impl Store {
         }
     }
 
+    /// Who this player is by now: a guest who joined an account here, or whose place another took.
+    pub(crate) fn became(&self, id: String) -> String {
+        let all = self.names("became");
+        let next = |id: &str| {
+            all.iter()
+                .filter_map(|line| line.split_once(' '))
+                .find_map(|(from, to)| (from == id).then(|| to.to_string()))
+        };
+        let mut id = id;
+        // (No longer than the list is: never round and round.)
+        for _ in 0..all.len() {
+            match next(&id) {
+                Some(to) => id = to,
+                None => break,
+            }
+        }
+        id
+    }
+
+    pub(crate) fn set_became(&self, before: &str, now: &str) {
+        let line = format!("{before} {now}");
+        let _one = self.locked(GAME_WAIT);
+        let mut all = self.names("became");
+        if !all.contains(&line) {
+            all.retain(|l| l.split(' ').next() != Some(before));
+            all.push(line);
+            self.set_names("became", &all);
+        }
+    }
+
     /// Players whose progress is only their own: every account that played here, and guests who were
     /// signed out. What waits for them is never handed on to whoever this device plays as next.
     /// (A list that can't be read may have had them on it.)
@@ -1295,7 +1325,7 @@ impl Store {
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
             let end = name.rsplit('.').next().unwrap_or("");
-            if ["lock", "guest", "account", "apart"].contains(&name.as_str()) {
+            if ["lock", "guest", "account", "apart", "became"].contains(&name.as_str()) {
                 continue;
             }
             if end == "due" {
@@ -1352,6 +1382,11 @@ impl Store {
             if e.file_name().to_string_lossy().starts_with(&theirs) {
                 remove(&e.path());
             }
+        }
+        let mut became = self.names("became");
+        if became.iter().any(|l| l.split(' ').any(|id| id == player)) {
+            became.retain(|l| l.split(' ').all(|id| id != player));
+            self.set_names("became", &became);
         }
         if self.dir.join("apart").exists() {
             self.change_apart(&[], &[player]);

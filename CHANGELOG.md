@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3 (not released)
+
+`partii-account`. No game has to change anything to update.
+
+- `partii-account`: after a guest signs in to an account, an offline start plays as that account at once: its saves are there, and what the game saves and unlocks is the account's. Also when the game still has the guest's token from before.
+
 ## 0.4.2 (2026-12-25)
 
 **If more than one player uses your game on the same device, update to this version.**
