@@ -1547,6 +1547,15 @@ impl Account {
     pub fn take_player_change(&self) -> Option<PlayerChange> {
         lock(&self.st).player_change.take()
     }
+    /// Who this player is by now, as this device knows it: the account a guest joined here, also at an
+    /// earlier start, or the guest who took their place. None: nobody else. For what a game keeps on
+    /// the device under a player's id: hand it on to the player named here, and to nobody else. It
+    /// says so once the saves have been handed on, a moment after the sign-in. It reads a file, so ask
+    /// when you need it, not each frame.
+    pub fn became(&self, player: &str) -> Option<String> {
+        let now = self.files.became(player.to_string());
+        (now != player).then_some(now)
+    }
     /// Hand the platform a purchase made in a platform store, to verify and
     /// unlock the game on every platform: App Store `("appstore",
     /// {"transaction": "<StoreKit 2 Transaction.id>"})`, Google Play
@@ -6346,6 +6355,30 @@ mod tests {
             assert_eq!(keys_of(&w, "bob"), Vec::<String>::new());
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// What a game keeps itself under a guest's id has to find its way too.
+    #[test]
+    fn a_game_can_ask_which_account_a_guest_became() {
+        let w = Shared::default();
+        let (edge, _) = world(&w);
+        let dir = new_dir("became");
+        let a = play(&dir, &edge, None, None);
+        assert_eq!(a.player_id().as_deref(), Some("p_guest1"));
+        assert_eq!(a.became("p_guest1"), None);
+        sign_in(&a, "ada");
+        until("it says so", || a.became("p_guest1").is_some());
+        assert_eq!(a.became("p_guest1").as_deref(), Some("p_ada"));
+        assert_eq!((a.became("p_ada"), a.became("p_nobody")), (None, None));
+        // Somebody else signs in: the guest is still part of the first account, who isn't part of theirs.
+        sign_in(&a, "bob");
+        assert_eq!(a.became("p_guest1").as_deref(), Some("p_ada"));
+        assert_eq!(a.became("p_ada"), None);
+        drop(a);
+        // At a later start too, without a connection.
+        let a = launch_with(&dir, OFFLINE, None);
+        assert_eq!(a.became("p_guest1").as_deref(), Some("p_ada"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The power goes when the files say who the guest became, and not yet whose the device is.
