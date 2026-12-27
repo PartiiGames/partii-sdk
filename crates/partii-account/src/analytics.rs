@@ -46,6 +46,13 @@ struct Queue {
     events: Vec<Value>,
     errors: Vec<Value>,
     owned: Option<bool>,
+    /// This queue's name, and how many entries it has named (`KEY`).
+    run: String,
+    named: u64,
+    /// The game let go of the account: once more, and the thread ends.
+    let_go: bool,
+    /// `end_session` has sent, or kept, all there is.
+    ended: bool,
     /// Sends asked for (errors, end_session) and sends done: the thread sends
     /// now while `flush_req > flush_done`; end_session waits for its own.
     flush_req: u64,
@@ -65,6 +72,83 @@ pub(crate) struct Setup {
 
 /// Whose an entry is, in the queue and its file; taken out before it's sent.
 const WHOSE: &str = "player";
+
+/// Which entry it is, `<queue>.<number>`; taken out before it's sent.
+const KEY: &str = "queued";
+
+impl Queue {
+    fn name(&mut self, e: &mut Value) {
+        self.named += 1;
+        e[KEY] = json!(format!("{}.{}", self.run, self.named));
+    }
+
+    fn add_event(&mut self, mut e: Value) {
+        self.name(&mut e);
+        self.events.push(e);
+        self.ended = false;
+        let over = self.events.len().saturating_sub(MAX_QUEUED);
+        self.events.drain(..over);
+    }
+
+    fn add_error(&mut self, mut e: Value) {
+        self.name(&mut e);
+        self.errors.push(e);
+        self.ended = false;
+    }
+
+    /// Put what waits into the file, next to what an account before or after this one of the same
+    /// process has there.
+    fn keep(&self, file: &Path) {
+        let forgotten = FILES.lock().unwrap_or_else(|p| p.into_inner());
+        self.keep_locked(file, &forgotten);
+    }
+
+    fn keep_locked(&self, file: &Path, forgotten: &[Forgotten]) {
+        let there = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_default();
+        let mine = format!("{}.", self.run);
+        // Switched off, it's off for all that's there; but one that was let go has no say any more.
+        let all_go = !self.enabled && !self.let_go;
+        let stays = |e: &Value| {
+            let of = |f: &&Forgotten| f.file == file && e[WHOSE] == f.player.as_str();
+            let mut before = forgotten.iter().filter(of).map(|f| f.at);
+            !before.any(|at| e["at"].as_u64().is_none_or(|e| e <= at))
+        };
+        let list = |name: &str, own: &[Value], most: usize| {
+            let there = there[name].as_array().cloned().unwrap_or_default();
+            let others = there.into_iter().filter(|e| {
+                let theirs = e[KEY].as_str().is_some_and(|k| k.starts_with(&mine));
+                !theirs && !all_go
+            });
+            let all = others.chain(own.iter().cloned());
+            let mut list: Vec<Value> = all.filter(&stays).collect();
+            let over = list.len().saturating_sub(most);
+            list.drain(..over);
+            list
+        };
+        let events = list("events", &self.events, MAX_QUEUED);
+        let errors = list("errors", &self.errors, MAX_ERRORS_QUEUED);
+        let _ = if events.is_empty() && errors.is_empty() {
+            std::fs::remove_file(file)
+        } else {
+            let all = json!({ "events": events, "errors": errors });
+            std::fs::write(file, all.to_string())
+        };
+    }
+}
+
+/// `forget_player`: nothing of theirs from before comes into the file any more, also from an account
+/// of this process that was let go and still has some.
+struct Forgotten {
+    file: PathBuf,
+    player: String,
+    at: u64,
+}
+
+/// One at a time reads or changes the queues' files.
+static FILES: Mutex<Vec<Forgotten>> = Mutex::new(Vec::new());
 
 /// Who plays, for the panic hook.
 static PLAYS: Mutex<Weak<Mutex<State>>> = Mutex::new(Weak::new());
@@ -128,10 +212,12 @@ impl Analytics {
             Some((session.clone(), s.version.clone()));
         let mut q = Queue {
             enabled: s.enabled,
+            run: session.clone(),
             ..Default::default()
         };
         // What an earlier launch couldn't send.
         let file = queue_file(&s.data_dir, &s.game);
+        let one = FILES.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(v) = std::fs::read_to_string(&file)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -139,16 +225,20 @@ impl Analytics {
             if s.enabled {
                 q.events = v["events"].as_array().cloned().unwrap_or_default();
                 q.errors = v["errors"].as_array().cloned().unwrap_or_default();
+                let run = q.run.clone();
                 for e in q.events.iter_mut().chain(&mut q.errors) {
                     if let Some(id) = e[WHOSE].as_str() {
                         e[WHOSE] = json!(now(id.to_string()));
                     }
+                    q.named += 1;
+                    e[KEY] = json!(format!("{run}.{}", q.named));
                 }
             }
             let _ = std::fs::remove_file(&file);
         }
+        drop(one);
         if s.enabled {
-            q.events.push(json!({ "name": "session_start", WHOSE: whose, "at": now_ms(), "session": session, "props": { "platform": s.platform, "version": s.version, "build": s.build } }));
+            q.add_event(json!({ "name": "session_start", WHOSE: whose, "at": now_ms(), "session": session, "props": { "platform": s.platform, "version": s.version, "build": s.build } }));
         }
         let q = Arc::new((Mutex::new(q), Condvar::new()));
         let shared = q.clone();
@@ -178,11 +268,7 @@ impl Analytics {
             if !q.enabled {
                 return;
             }
-            q.events.push(json!({ "name": name, WHOSE: whose, "at": now_ms(), "session": session, "props": if props.is_object() { props } else { json!({}) } }));
-            if q.events.len() > MAX_QUEUED {
-                let over = q.events.len() - MAX_QUEUED;
-                q.events.drain(..over);
-            }
+            q.add_event(json!({ "name": name, WHOSE: whose, "at": now_ms(), "session": session, "props": if props.is_object() { props } else { json!({}) } }));
         });
     }
 
@@ -201,7 +287,7 @@ impl Analytics {
             }
             let mut e = error_json(kind, message, backtrace, context, session, now_ms());
             e[WHOSE] = json!(whose);
-            q.errors.push(e);
+            q.add_error(e);
             if q.errors.len() > MAX_ERRORS_QUEUED {
                 q.errors.remove(0);
             }
@@ -221,13 +307,21 @@ impl Analytics {
     }
 
     /// Nothing of this player stays, here and in the files.
-    pub(crate) fn forget(&self, player: &str) {
-        let others = |e: &Value| e[WHOSE].as_str() != Some(player);
+    pub(crate) fn forget(&self, players: &[String]) {
+        let others = |e: &Value| {
+            let whose = e[WHOSE].as_str();
+            !whose.is_some_and(|w| players.iter().any(|p| p == w))
+        };
         self.with(|q| {
             q.events.retain(others);
             q.errors.retain(others);
-            // (Written again when it can't be sent.)
-            let _ = std::fs::remove_file(&self.file);
+            let mut forgotten = FILES.lock().unwrap_or_else(|p| p.into_inner());
+            forgotten.extend(players.iter().map(|player| Forgotten {
+                file: self.file.clone(),
+                player: player.clone(),
+                at: now_ms(),
+            }));
+            q.keep_locked(&self.file, &forgotten);
         });
         let panics = self.file.with_file_name(PANIC_FILE);
         let read = std::fs::read_to_string(&panics).ok();
@@ -235,6 +329,12 @@ impl Analytics {
             list.retain(others);
             let _ = std::fs::write(&panics, Value::Array(list).to_string());
         }
+    }
+
+    /// The thread sends what's queued once more, and ends. What it can't send waits in the file.
+    pub(crate) fn let_go(&self) {
+        self.with(|q| q.let_go = true);
+        self.q.1.notify_all();
     }
 
     pub(crate) fn set_owned(&self, owned: bool) {
@@ -265,11 +365,9 @@ impl Analytics {
         }
         let all_sent = g.events.is_empty() && g.errors.is_empty();
         if !all_sent && g.enabled {
-            let _ = std::fs::write(
-                &self.file,
-                json!({ "events": g.events, "errors": g.errors }).to_string(),
-            );
+            g.keep(&self.file);
         }
+        g.ended = true;
         all_sent
     }
 }
@@ -356,12 +454,13 @@ fn run(
 ) {
     let (m, cv) = &*q;
     let mut wait = EVERY;
+    let file = queue_file(&s.data_dir, &s.game);
     loop {
         // Sleep until the next tick or a flush.
-        let asked = {
+        let (asked, last) = {
             let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
             let until = Instant::now() + wait;
-            while g.flush_req == g.flush_done {
+            while g.flush_req == g.flush_done && !g.let_go {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -371,7 +470,11 @@ fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .0;
             }
-            g.flush_req
+            if g.let_go && g.ended {
+                g.keep(&file);
+                return;
+            }
+            (g.flush_req, g.let_go)
         };
         // A panic written by the hook (an earlier launch, or a thread of this one).
         let panic_path = s.data_dir.join(PANIC_FILE);
@@ -401,7 +504,7 @@ fn run(
                     e[WHOSE] = p[WHOSE]
                         .as_str()
                         .map_or(Value::Null, |id| json!(now(id.into())));
-                    g.errors.push(e);
+                    g.add_error(e);
                 }
             }
         }
@@ -409,7 +512,7 @@ fn run(
         let mut ok = true;
         // Errors first, then events, a batch at a time.
         loop {
-            let (batch, owned, is_errors) = {
+            let (batch, sent, owned, is_errors) = {
                 // One batch is one player's: `theirs` of who plays now, the rest nobody's.
                 let (token, plays) = {
                     let s = lock(&st);
@@ -424,24 +527,27 @@ fn run(
                     c.player_token = token.clone().filter(|_| first);
                     let same = list.iter().take(most).take_while(|e| theirs(e) == first);
                     let mut batch: Vec<Value> = same.cloned().collect();
+                    let sent: Vec<Value> = batch.iter().map(|e| e[KEY].clone()).collect();
                     for e in batch.iter_mut().filter_map(Value::as_object_mut) {
                         e.remove(WHOSE);
+                        e.remove(KEY);
                     }
-                    batch
+                    (batch, sent)
                 };
                 let g = m.lock().unwrap_or_else(|p| p.into_inner());
                 if !g.enabled {
                     break;
                 }
                 if !g.errors.is_empty() {
-                    (take(&g.errors, ERRORS_BATCH), g.owned, true)
+                    let (batch, sent) = take(&g.errors, ERRORS_BATCH);
+                    (batch, sent, g.owned, true)
                 } else if !g.events.is_empty() {
-                    (take(&g.events, BATCH), g.owned, false)
+                    let (batch, sent) = take(&g.events, BATCH);
+                    (batch, sent, g.owned, false)
                 } else {
                     break;
                 }
             };
-            let n = batch.len();
             let mut body = json!({ "device": s.device, "platform": s.platform, "version": s.version, "build": s.build });
             if let Some(o) = owned {
                 body["owned"] = json!(o);
@@ -464,8 +570,8 @@ fn run(
                     } else {
                         &mut g.events
                     };
-                    let n = n.min(list.len());
-                    list.drain(..n);
+                    // (Exactly these: the queue may be another one by now.)
+                    list.retain(|e| !sent.contains(&e[KEY]));
                 }
                 Sent::Later => {
                     ok = false;
@@ -476,21 +582,19 @@ fn run(
         let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
         g.flush_done = g.flush_done.max(asked);
         // Offline: keep what's queued on disk (a crash or kill loses nothing sent before).
-        if !ok && g.enabled {
-            let _ = std::fs::write(
-                queue_file(&s.data_dir, &s.game),
-                json!({ "events": g.events, "errors": g.errors }).to_string(),
-            );
-        } else {
-            let _ = std::fs::remove_file(queue_file(&s.data_dir, &s.game));
-        }
+        g.keep(&file);
         wait = if ok {
             EVERY
         } else {
             (wait * 2).min(Duration::from_secs(300))
         };
+        // (Only a round that began after it was let go is the last.)
+        let over = last && (g.flush_req == g.flush_done || !ok);
         drop(g);
         cv.notify_all();
+        if over {
+            return;
+        }
     }
 }
 

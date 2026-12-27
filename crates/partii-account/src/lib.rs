@@ -61,6 +61,7 @@
 mod analytics;
 pub mod buy;
 mod crash_addrs;
+mod runs;
 mod saves;
 mod session;
 pub use analytics::{install_panic_hook, this_platform, MAX_QUEUED};
@@ -217,6 +218,11 @@ struct State {
     /// Files to bring up to date, and the thread that does it.
     dirty: HashSet<saves::Key>,
     disk: Option<Sender<()>>,
+    /// Which save is in each file, as this account wrote or found it.
+    ours: HashMap<saves::Key, u64>,
+    files: Option<Store>,
+    /// Which account of this process it is.
+    run: runs::Run,
     /// `forget_player`: whose. Nothing more goes on the disk until someone signs in.
     forgotten: Option<String>,
     /// Files that couldn't be read: whose (a hash), and the slot.
@@ -403,6 +409,8 @@ enum Job {
     },
     /// Fetch the items the player holds.
     Items,
+    /// The game let go of the account: what it asked before that is still done.
+    LetGo,
 }
 
 /// An achievement unlock or progress waiting to reach partii.
@@ -549,6 +557,9 @@ pub fn device_id(dir: &Path) -> String {
 struct Cached {
     game: String,
     owns: Vec<String>,
+    /// Whose. None: written by 0.4.5 or older.
+    #[serde(default)]
+    player: Option<String>,
     /// The platform's signed copy (kept for support and future checks).
     signed: String,
     /// Unix ms after which the cache no longer unlocks anything.
@@ -715,6 +726,7 @@ fn signed_in(
         }
         if !merged {
             s.items = None;
+            s.owns = None;
             s.achieved.clear();
             s.newly.clear();
         }
@@ -922,6 +934,7 @@ struct Over(Arc<Mutex<State>>);
 impl Drop for Over {
     fn drop(&mut self) {
         lock(&self.0).disk = None;
+        runs::of(&self.0).thread_over();
     }
 }
 
@@ -930,9 +943,14 @@ impl Drop for Over {
 impl Drop for Account {
     fn drop(&mut self) {
         self.files_done();
-        // The game may start the next account at once, and the files are that one's then: an answer that
-        // still comes changes nothing here. (What isn't written yet still is.)
-        lock(&self.st).disk = None;
+        let run = runs::of(&self.st);
+        run.let_go();
+        if on_disk(&self.st, Duration::ZERO) {
+            run.written();
+        }
+        self.analytics.let_go();
+        // (A sign-in in the browser that still waits doesn't keep the worker.)
+        let _ = self.jobs.send(Job::LetGo);
     }
 }
 
@@ -967,6 +985,7 @@ impl Account {
                 .join(format!("partii-saves-{}", slot_for(&cfg.game))),
             achievements_path,
         );
+        let run = runs::Run::new(store.dir.clone());
         // (Not for long: this is the game's own thread.)
         let one = store.locked(saves::GAME_WAIT);
         let (kept, damaged) = store.load();
@@ -1000,6 +1019,8 @@ impl Account {
             }
             s.earner = me;
             s.disk = Some(wake);
+            s.ours.clone_from(&ours);
+            (s.files, s.run) = (Some(store.clone()), run.clone());
             s.device_guest = Some(session::device_guest(
                 &device_id(&cfg.data_dir),
                 &cfg.display_name,
@@ -1009,12 +1030,16 @@ impl Account {
         drop(one);
         {
             let (store, st, merge) = (store.clone(), st.clone(), cfg.merge);
+            let run = run.clone();
             std::thread::Builder::new()
                 .name("partii-saves".into())
                 .spawn(move || {
+                    // (A disk that takes longer than this takes nothing of this one's either.)
+                    run.wait_written(Duration::from_secs(10));
                     let me = lock(&st).me().to_string();
                     store.tidy(&me, std::time::SystemTime::now());
                     saves::disk(store, merge, &st, woken, ours);
+                    run.thread_over();
                 })
                 .expect("partii-saves thread");
         }
@@ -1023,7 +1048,16 @@ impl Account {
             .ok()
             .and_then(|s| serde_json::from_str::<Cached>(&s).ok())
         {
-            if c.until > now_ms() && c.game == cfg.game {
+            let me = lock(&st).earner.clone();
+            let theirs = match (&c.player, &me) {
+                (Some(whose), Some(me)) => store.became(whose.clone()) == *me,
+                // One of the two isn't known: only when nobody else played here.
+                (whose, me) => {
+                    let who = whose.as_ref().or(me.as_ref()).map_or("", String::as_str);
+                    !store.may_be_anothers(who)
+                }
+            };
+            if c.until > now_ms() && c.game == cfg.game && theirs {
                 lock(&st).owns = Some(c.owns);
             }
         }
@@ -1058,6 +1092,8 @@ impl Account {
             .spawn(move || {
                 // Once this thread is done, nothing changes any more: the disk's thread ends too.
                 let _over = Over(shared.clone());
+                // (Not for as long as a dead connection takes: the player waits too.)
+                run.wait_over(Duration::from_secs(10));
                 let mut c = Client {
                     base: cfg.edge.clone(),
                     key: cfg.key.clone(),
@@ -1076,6 +1112,9 @@ impl Account {
                 // This device is the player's: the next start plays as them without a token.
                 let mut devices = false;
                 loop {
+                    if run.has_next() {
+                        return;
+                    }
                     let stored = c.player_token.is_some();
                     let reply = if stored {
                         call(&c, "playersMe", &[], None)
@@ -1089,6 +1128,10 @@ impl Account {
                         call(&c, "playersGuest", &[], Some(ask))
                     };
                     let (status, v, asked) = (reply.status, reply.body, reply.wait);
+                    if run.has_next() {
+                        // As if the power had gone: the next one asks who plays here.
+                        return;
+                    }
                     let problem = match status {
                         _ if v["ok"] == true => {
                             if !stored {
@@ -1189,7 +1232,12 @@ impl Account {
                             Ok(job) => later.push_back(job),
                             Err(RecvTimeoutError::Timeout) => break,
                             // The game let go of the account: what it queued is still sent.
-                            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(left),
+                            Err(RecvTimeoutError::Disconnected) => {
+                                run.sleep(left);
+                                if run.has_next() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -1447,7 +1495,11 @@ impl Account {
                             // With the guest's token along, the platform links the
                             // identity to it, or merges it into the account.
                             let (with, before) = session::to_sign_in(&c, &shared, &store, false);
-                            let out = match with.json("playersLogin", &[], Some(body)) {
+                            let out = with.json("playersLogin", &[], Some(body));
+                            if run.has_next() {
+                                break;
+                            }
+                            let out = match out {
                                 Ok(v) if token_of(&v).is_some() => {
                                     let along = who_signed_in(&before, &v, &store, &shared);
                                     c.player_token = token_of(&v);
@@ -1556,6 +1608,8 @@ impl Account {
                             };
                             browser_over(&shared, this, why);
                         }
+                        Job::SignedIn(..) if run.is_let_go() => {}
+                        Job::LetGo => break,
                         Job::SignedIn(v, before) => {
                             if v["player_token"].as_str().is_none_or(str::is_empty) {
                                 lock(&shared).login = Some(Err("sign-in refused".into()));
@@ -2048,9 +2102,11 @@ impl Account {
     /// start it again without the token; until someone signs in, this one keeps nothing on the
     /// device.
     pub fn forget_player(&self) {
-        let (me, others) = {
+        let (me, all, others) = {
             let mut s = lock(&self.st);
             let me = s.me().to_string();
+            let mut all = std::mem::take(&mut s.was);
+            all.push(me.clone());
             s.forgotten = Some(me.clone());
             s.kept.retain(|k| k.player != me);
             s.saves.clear();
@@ -2062,10 +2118,10 @@ impl Account {
             s.achieved.clear();
             s.owns = None;
             s.unlocks.retain(|a| a.player.as_deref() != Some(&me));
-            (me, s.unlocks.clone())
+            (me, all, s.unlocks.clone())
         };
         self.files.forget(&me, &others);
-        self.analytics.forget(&me);
+        self.analytics.forget(&all);
         let _ = std::fs::remove_file(&self.cache_file);
     }
 
@@ -2386,8 +2442,10 @@ fn fetch(c: &Client, game: &str, st: &Mutex<State>, slot: &str) {
 
 /// Hold playersEntitlementsWait open until the game is owned or the watch ends.
 fn watch_purchase(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
+    let whose = lock(st).me().to_string();
     loop {
-        let until = lock(st).watching;
+        let let_go = runs::of(st).is_let_go();
+        let until = lock(st).watching.filter(|_| !let_go);
         let Some(until) = until.filter(|u| *u > std::time::Instant::now()) else {
             break;
         };
@@ -2404,7 +2462,7 @@ fn watch_purchase(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
             None,
         ) {
             Ok(v) if v["owned"] == true => {
-                refresh(c, game, st, cache);
+                refresh_of(&whose, c, game, st, cache);
                 lock(st).purchased = true;
                 break;
             }
@@ -2419,6 +2477,12 @@ fn watch_purchase(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
 }
 
 fn refresh(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
+    let whose = lock(st).me().to_string();
+    refresh_of(&whose, c, game, st, cache);
+}
+
+/// `whose`: who `c` plays as.
+fn refresh_of(whose: &str, c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
     let Ok(v) = json_as(c, st, "playersEntitlements", &[("game", game)], None) else {
         return;
     };
@@ -2434,13 +2498,21 @@ fn refresh(c: &Client, game: &str, st: &Mutex<State>, cache: &Path) {
         .collect();
     {
         let mut s = lock(st);
+        if s.me() != whose {
+            // Somebody else signed in meanwhile.
+            return;
+        }
         s.owns = Some(owns.clone());
         if s.forgotten.is_some() {
             return;
         }
     }
+    if runs::of(st).has_next() {
+        return;
+    }
     let cached = Cached {
         game: game.into(),
+        player: (!whose.is_empty()).then(|| whose.into()),
         owns,
         signed: v["signed"].as_str().unwrap_or("").to_string(),
         until: now_ms() + WEEK_MS,
@@ -2471,6 +2543,7 @@ fn refuse(job: Job, st: &Mutex<State>, code: &str, message: &str) {
         | Job::SignedIn(..)
         | Job::Achievements
         | Job::WatchPurchase(_)
+        | Job::LetGo
         | Job::Items => {}
     }
 }
@@ -2498,6 +2571,10 @@ enum Next {
 fn next_job(rx: &Receiver<Job>, later: &mut VecDeque<Job>, st: &Mutex<State>) -> Next {
     if let Some(job) = later.pop_front() {
         return Next::Job(job);
+    }
+    if runs::of(st).is_let_go() {
+        // What was asked before that, and no more.
+        return rx.try_recv().map_or(Next::Over, Next::Job);
     }
     let next = {
         let s = lock(st);
@@ -3072,13 +3149,25 @@ mod tests {
     fn fake(
         answer: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
+        fake_with(answer, None)
+    }
+
+    /// How long a call takes to get to Partii, and its answer back.
+    type Way = Box<dyn FnMut() -> (Duration, Duration) + Send>;
+
+    /// With a `way`, many calls are under way at a time.
+    fn fake_with(
+        answer: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + 'static,
+        mut way: Option<Way>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for mut s in l.incoming().flatten() {
+            let answer = Arc::new(Mutex::new(answer));
+            let serve = move |mut s: std::net::TcpStream, there: Duration, back: Duration| {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut line = String::new();
                 let _ = r.read_line(&mut line);
@@ -3105,9 +3194,20 @@ mod tests {
                 );
                 log.lock().unwrap().push(format!("{call} {token}"));
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let (status, reply) = answer(&call, &token, &body);
+                std::thread::sleep(there);
+                let (status, reply) = (answer.lock().unwrap())(&call, &token, &body);
+                std::thread::sleep(back);
                 let b = reply.to_string();
                 let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            };
+            for s in l.incoming().flatten() {
+                match &mut way {
+                    None => serve(s, Duration::ZERO, Duration::ZERO),
+                    Some(way) => {
+                        let ((there, back), serve) = (way(), serve.clone());
+                        std::thread::spawn(move || serve(s, there, back));
+                    }
+                }
             }
         });
         (addr, seen)
@@ -3591,14 +3691,17 @@ mod tests {
         until("ready", || a.ready() && got.lock().unwrap().len() == 1);
         assert_eq!(*got.lock().unwrap(), ["p_ada adas"]);
         assert!(!a.achieved("sams") && !a.achieved("guests"));
+        let queue = dir.join("partii-achievements-g.json");
+        let left = |n| until("in the file", || read_queue(&queue).len() == n);
+        left(2);
         // Then the guest, then Sam: each gets their own.
         let g = launch(&dir, &edge, None);
         until("ready", || g.ready());
         assert_eq!(got.lock().unwrap()[1..], ["p_guest guests"]);
+        left(1);
         let s = launch(&dir, &edge, Some(token_for("p_sam")));
         until("ready", || s.ready());
         assert_eq!(got.lock().unwrap()[2..], ["p_sam sams"]);
-        let queue = dir.join("partii-achievements-g.json");
         until("nothing waits", || !queue.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4862,8 +4965,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Tests that measure milliseconds don't run next to the one with all the threads.
+    static QUIET: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_big_save_doesnt_hold_up_the_frame() {
+        let _quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
         let dir = new_dir("frame");
         let (edge, _) = fake(partii(Cloud::default(), false));
         let a = play(&dir, &edge, None, None);
@@ -5197,6 +5304,7 @@ mod tests {
 
     #[test]
     fn a_lock_somebody_else_holds_doesnt_hold_up_the_game() {
+        let _quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
         let dir = new_dir("held-lock");
         drop(launch(&dir, OFFLINE, Some(token_for("p_sam"))));
         settle(100);
@@ -7307,10 +7415,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Signed out in the game and started again at once: an answer the last account still gets doesn't
-    /// put its old save over what the next one keeps.
+    /// Signed out in the game and started again at once: the files keep the next account's save, whenever
+    /// the last one's answers come.
     #[test]
-    fn an_account_let_go_writes_nothing_later() {
+    fn the_files_are_the_next_accounts() {
         let dir = new_dir("let-go");
         // (Partii's answers take a while.)
         let edge = || {
@@ -7727,4 +7835,362 @@ mod tests {
         a.write_save("progress", &json!({ "level": level }).to_string());
         until("on the disk", || on_disk(&a.st, Duration::ZERO));
     }
+
+    /// Saved, let go at once (a sign-out in the game), and Partii's yes comes a moment later: with it
+    /// the save is done here, and what she saves elsewhere stays the newest. `next`: another account
+    /// starts before the yes, hers or somebody else's.
+    #[test]
+    fn a_yes_after_letting_go_still_counts() {
+        for last in [true, false] {
+            for next in [None, Some("ada"), Some("bob")] {
+                let (w, dir) = (Shared::default(), new_dir("let-go-yes"));
+                let answers = answers_of(&w);
+                let (edge, _) = fake(move |c, t, b| {
+                    let is = answers(c, t, b);
+                    if c.starts_with("PUT") {
+                        settle(400);
+                    }
+                    is
+                });
+                let start = |who: &str| {
+                    Account::start(AccountConfig {
+                        edge: edge.clone(),
+                        key: Some("pk_x".into()),
+                        player_token: Some(stored(who)),
+                        game: "g".into(),
+                        data_dir: dir.clone(),
+                        slots: vec!["progress".into()],
+                        last_write_wins: last.then(|| "progress".into()).into_iter().collect(),
+                        analytics: false,
+                        ..AccountConfig::default()
+                    })
+                };
+                let a = start("ada");
+                until("ready", || a.ready());
+                a.write_save("progress", r#"{"level":1}"#);
+                settle(100);
+                drop(a);
+                if let Some(who) = next {
+                    let a = start(who);
+                    until("ready", || a.ready());
+                    until("sent", || a.pending_writes() == 0);
+                    drop(a);
+                }
+                until("removed", || waiting_files(&dir).is_empty());
+                {
+                    let cloud = w.lock().unwrap().cloud.clone();
+                    let rev = cloud.lock().unwrap()["p_ada/progress"].0;
+                    put(&cloud, "p_ada/progress", rev + 1, json!({"level":30}));
+                }
+                let a = start("ada");
+                until("ready", || a.ready());
+                until("sent", || a.pending_writes() == 0);
+                assert_eq!(cloud_of(&w, "p_ada/progress"), Some(json!({"level":30})));
+                assert!(a.take_save_conflict().is_none(), "{last} {next:?}");
+                drop(a);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// Also while the last one waits for its next try.
+    #[test]
+    fn the_next_account_signs_in_at_once() {
+        let _quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = new_dir("next-at-once");
+        let a = launch(&dir, OFFLINE, None);
+        // Its tries are seconds apart by now.
+        settle(7000);
+        assert!(!a.ready());
+        drop(a);
+        let (edge, _) = fake(partii(Cloud::default(), false));
+        let since = Instant::now();
+        let a = play(&dir, &edge, None, None);
+        assert!(
+            since.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            since.elapsed()
+        );
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The game runs twice, and one of them has got the save to Partii: that's enough, also for the
+    /// other one, whose connection comes back later.
+    #[test]
+    fn a_save_is_sent_by_one_of_two_games() {
+        // `more`: and it has saved again since, which waits.
+        for (last, more) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (w, dir) = (Shared::default(), new_dir("two-sent"));
+            let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (answers, is) = (answers_of(&w), down.clone());
+            let (late, _) =
+                fake(
+                    move |c, t, b| match is.load(std::sync::atomic::Ordering::SeqCst) {
+                        true => no(503, "down"),
+                        false => answers(c, t, b),
+                    },
+                );
+            let out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (answers, is) = (answers_of(&w), out.clone());
+            let (edge, _) =
+                fake(
+                    move |c, t, b| match is.load(std::sync::atomic::Ordering::SeqCst) {
+                        true => no(503, "down"),
+                        false => answers(c, t, b),
+                    },
+                );
+            let start = |edge: &str| {
+                Account::start(AccountConfig {
+                    edge: edge.into(),
+                    key: Some("pk_x".into()),
+                    player_token: Some(stored("ada")),
+                    game: "g".into(),
+                    data_dir: dir.clone(),
+                    slots: vec!["progress".into()],
+                    last_write_wins: last.then(|| "progress".into()).into_iter().collect(),
+                    analytics: false,
+                    ..AccountConfig::default()
+                })
+            };
+            let a = start(&late);
+            a.write_save("progress", r#"{"level":1}"#);
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            let b = start(&edge);
+            until("ready", || b.ready());
+            until("sent", || b.pending_writes() == 0);
+            until("removed", || waiting_files(&dir).is_empty());
+            if more {
+                out.store(true, std::sync::atomic::Ordering::SeqCst);
+                b.write_save("progress", r#"{"level":2}"#);
+                until("on the disk", || on_disk(&b.st, Duration::ZERO));
+            }
+            let cloud = w.lock().unwrap().cloud.clone();
+            put(&cloud, "p_ada/progress", 2, json!({"level":30}));
+            down.store(false, std::sync::atomic::Ordering::SeqCst);
+            until("ready again", || a.ready());
+            until("done", || a.pending_writes() == 0);
+            assert_eq!(cloud_of(&w, "p_ada/progress"), Some(json!({"level":30})));
+            assert!(a.take_save_conflict().is_none(), "last write wins: {last}");
+            assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":30}"#));
+            drop((a, b));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The game runs twice without a connection, and both write again and again.
+    #[test]
+    fn two_games_that_wait_keep_what_both_saved() {
+        let dir = new_dir("two-wait");
+        let two = [(); 2].map(|()| launch_with(&dir, OFFLINE, Some(merge_objects)));
+        for n in 0..4 {
+            for (i, a) in two.iter().enumerate() {
+                let mine: serde_json::Map<String, Value> =
+                    (0..=n).map(|n| (format!("{i}-{n}"), json!(1))).collect();
+                a.write_save("progress", &json!(mine).to_string());
+                until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            }
+        }
+        drop(two);
+        let w = Shared::default();
+        let (edge, _) = world(&w);
+        let a = play(&dir, &edge, None, Some(merge_objects));
+        until("sent", || a.pending_writes() == 0);
+        let there = cloud_of(&w, "p_guest1/progress").unwrap();
+        assert_eq!(there.as_object().unwrap().len(), 8, "{there}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The player is forgotten while a batch is on its way: all that's queued after it still goes,
+    /// and nothing of the guest they were before.
+    #[test]
+    fn after_forgetting_a_player_all_the_rest_is_sent() {
+        let got = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = got.clone();
+        let rest = unlocks(Default::default(), None, true);
+        let (edge, _) = fake_with(
+            move |c, t, b| {
+                let Some(list) = b["events"].as_array() else {
+                    return rest(c, t, b);
+                };
+                for e in list {
+                    assert!(e.get("queued").is_none(), "{e}");
+                    log.lock().unwrap().push(e["name"].as_str().unwrap().into());
+                }
+                (200, json!({ "ok": true }))
+            },
+            Some(Box::new(|| (Duration::ZERO, Duration::from_millis(600)))),
+        );
+        let dir = new_dir("forget-flight");
+        let a = tells(&dir, &edge, Some(token_for("p_guest")));
+        until("ready", || a.ready());
+        std::thread::scope(|s| {
+            s.spawn(|| a.end_session(Duration::from_secs(3)));
+            settle(200);
+            a.track("guests", json!({}));
+            a.login("email", json!({}));
+            until("login", || a.take_login() == Some(Ok(())));
+        });
+        for i in 0..5 {
+            a.track(&format!("ada{i}"), json!({}));
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| a.end_session(Duration::from_secs(3)));
+            settle(250);
+            a.track("guests", json!({}));
+            a.forget_player();
+            for i in 0..9 {
+                a.track(&format!("after{i}"), json!({}));
+            }
+        });
+        assert!(a.end_session(Duration::from_secs(5)));
+        let got = got.lock().unwrap().clone();
+        for i in 0..9 {
+            let name = format!("after{i}");
+            assert_eq!(got.iter().filter(|n| **n == name).count(), 1, "{got:?}");
+        }
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Who was a guest before is forgotten with the player.
+    #[test]
+    fn forgetting_a_player_forgets_the_guest_they_were() {
+        let dir = new_dir("forget-guest");
+        let rest = unlocks(Default::default(), None, true);
+        let (edge, _) = fake(move |c, t, b| match b["events"].is_array() {
+            true => no(503, "down"),
+            false => rest(c, t, b),
+        });
+        let a = tells(&dir, &edge, Some(token_for("p_guest")));
+        until("ready", || a.ready());
+        a.track("as_guest", json!({}));
+        a.login("email", json!({}));
+        until("login", || a.take_login() == Some(Ok(())));
+        a.track("as_ada", json!({}));
+        assert!(!a.end_session(Duration::from_secs(3)));
+        let file = dir.join("partii-analytics-g.json");
+        let there = std::fs::read_to_string(&file).unwrap();
+        assert!(there.contains("as_guest") && there.contains("p_guest"));
+        a.forget_player();
+        let there = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(!there.contains("p_guest") && !there.contains("p_ada"));
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// That includes what an account that was let go still has of them.
+    #[test]
+    fn a_forgotten_player_stays_forgotten() {
+        let dir = new_dir("forget-last");
+        let (down, _) = fake_with(
+            |_, _, _| no(503, "down"),
+            Some(Box::new(|| (Duration::ZERO, Duration::from_millis(800)))),
+        );
+        let a = tells(&dir, &down, Some(token_for("p_ada")));
+        a.track("first", json!({}));
+        let st = Arc::downgrade(&a.st);
+        drop(a);
+        settle(50);
+        let b = tells(&dir, OFFLINE, Some(token_for("p_ada")));
+        b.forget_player();
+        until("ends", || st.strong_count() == 0);
+        settle(1200);
+        let file = dir.join("partii-analytics-g.json");
+        let there = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(!there.contains("p_ada"), "{there}");
+        drop(b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An account that was let go ends, and leaves the next one's events in the file.
+    #[test]
+    fn each_accounts_events_wait_for_themselves() {
+        let _hook = HOOK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = new_dir("events-next");
+        let (up, _) = told(false);
+        // (Its answer comes when the next account has written its own.)
+        let (edge, _) = fake_with(
+            |_, _, _| (200, json!({ "ok": true })),
+            Some(Box::new(|| (Duration::ZERO, Duration::from_millis(900)))),
+        );
+        let a = tells(&dir, &edge, Some(token_for("p_ada")));
+        a.track("adas", json!({}));
+        let st = Arc::downgrade(&a.st);
+        drop(a);
+        settle(100);
+        let b = tells(&dir, OFFLINE, Some(token_for("p_sam")));
+        b.track("sams", json!({}));
+        assert!(!b.end_session(Duration::from_secs(5)));
+        until("ends", || st.strong_count() == 0);
+        let there = std::fs::read_to_string(dir.join("partii-analytics-g.json")).unwrap();
+        assert!(there.contains("sams") && !there.contains("adas"), "{there}");
+        drop(b);
+        // One that can't send leaves its own next to them.
+        let c = tells(&dir, OFFLINE, Some(token_for("p_ada")));
+        c.track("adas_again", json!({}));
+        drop(c);
+        let file = dir.join("partii-analytics-g.json");
+        let both = |t: String| t.contains("sams") && t.contains("adas_again");
+        until("kept", || std::fs::read_to_string(&file).is_ok_and(both));
+        drop(up);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An answer about what somebody owns belongs to the player who asked, however late it comes, and
+    /// an offline start unlocks for that player.
+    #[test]
+    fn what_somebody_owns_is_theirs_alone() {
+        let dir = new_dir("owns-late");
+        let start = |edge: &str, who: &str| {
+            let a = tells(&dir, edge, Some(token_for(who)));
+            a.set_analytics(false);
+            a
+        };
+        let owned = |late: u64| {
+            fake_with(
+                move |c, t, _| {
+                    let hers = token_player(t).as_deref() == Some("p_ada");
+                    let owns = json!([{ "game": "g", "sku": "full" }]);
+                    let id = token_player(t).unwrap_or_default();
+                    let owns = if hers { owns } else { json!([]) };
+                    if c.contains("entitlements") && hers {
+                        settle(late);
+                    }
+                    (
+                        200,
+                        json!({ "ok": true, "player": { "id": id, "providers": ["email"] },
+                        "entitlements": owns, "achievements": [], "items": [], "signed": "" }),
+                    )
+                },
+                Some(Box::new(|| (Duration::ZERO, Duration::ZERO))),
+            )
+            .0
+        };
+        let a = start(&owned(700), "p_ada");
+        settle(400);
+        drop(a);
+        let b = start(&owned(0), "p_sam");
+        until("ready", || b.ready());
+        assert_eq!(b.owns("full"), Some(false));
+        drop(b);
+        settle(1000);
+        let b = start(OFFLINE, "p_sam");
+        assert_ne!(b.owns("full"), Some(true));
+        drop(b);
+        // Hers is hers, also offline.
+        let a = start(&owned(0), "p_ada");
+        until("ready", || a.ready());
+        drop(a);
+        let b = start(OFFLINE, "p_sam");
+        assert_eq!(b.owns("full"), None);
+        drop(b);
+        let a = start(OFFLINE, "p_ada");
+        assert_eq!(a.owns("full"), Some(true));
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    mod orders;
 }

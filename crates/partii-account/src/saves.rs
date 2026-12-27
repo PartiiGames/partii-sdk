@@ -202,6 +202,28 @@ fn merged(merge: Merge, slot: &str, mine: &str, theirs: &str, waited: bool) -> O
     Some(both)
 }
 
+/// Put `old` into `k`: a save that knew nothing of it.
+fn join(merge: Merge, k: &mut KeptSave, old: KeptSave) {
+    let old = one(merge, old);
+    if let Some(both) = merged(merge, &k.slot, &k.data, &old.data, true) {
+        k.data = both;
+    }
+    // (Made from both: Partii says what it doesn't know of.)
+    k.base = old.base;
+    k.knows.push(old.id);
+    k.knows.extend(old.knows);
+    k.sent.extend(old.sent);
+}
+
+/// `k` with what it had to take in (`unseen`) in it.
+fn one(merge: Merge, mut k: KeptSave) -> KeptSave {
+    if let Some(old) = k.unseen.take() {
+        join(merge, &mut k, *old);
+    }
+    k.both = None;
+    k
+}
+
 // ---- in memory
 
 impl State {
@@ -707,6 +729,15 @@ fn put_save(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, k: &KeptSave) ->
     Put::Conflict("the save kept changing on another device".into())
 }
 
+/// What was taken in (`Store::put`) while `sent` was on its way without it: it goes next.
+fn late(unseen: Option<Box<KeptSave>>, sent: &KeptSave) -> Option<KeptSave> {
+    let had = sent.unseen.as_ref().map(|old| old.id);
+    let mut k = *unseen.filter(|old| Some(old.id) != had)?;
+    (k.again, k.waited, k.next) = (true, true, None);
+    k.why = TRYING_AGAIN.into();
+    Some(k)
+}
+
 struct Sent {
     result: Result<(), (String, String)>,
     /// Nobody is served now: no answer, or too many requests.
@@ -728,6 +759,16 @@ fn send_one(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str) -> S
             stop: false,
         };
     };
+    let files = lock(st).files.clone();
+    if files.is_some_and(|files| files.gone(st, &k)) {
+        // It's at Partii already, or part of a newer one.
+        lock(st).kept.retain(|x| x.id != k.id || x.conflict);
+        crate::fetch(c, &cfg.game, st, slot);
+        return Sent {
+            result: Ok(()),
+            stop: false,
+        };
+    }
     let start = Instant::now();
     let done = put_save(c, cfg, st, &k);
     let slow = start.elapsed() >= crate::call_limit().mul_f64(0.9);
@@ -752,7 +793,8 @@ fn send_one(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str) -> S
             }
             if let Some(i) = i {
                 if same {
-                    s.kept.remove(i);
+                    let now = s.kept.remove(i);
+                    s.kept.extend(late(now.unseen, &k));
                 } else {
                     let given = s.given.get(&k.slot).copied().unwrap_or(0);
                     let newer = &mut s.kept[i];
@@ -777,8 +819,9 @@ fn send_one(c: &Client, cfg: &AccountConfig, st: &Mutex<State>, slot: &str) -> S
         }
         Put::Conflict(message) => {
             if let (Some(i), true) = (i, same) {
-                let k = s.kept.remove(i);
-                s.lost(k);
+                let mut now = s.kept.remove(i);
+                s.kept.extend(late(now.unseen.take(), &k));
+                s.lost(now);
             }
             s.unread(&k.slot);
             Sent {
@@ -945,7 +988,7 @@ const LATER: &str = "later";
 /// `partii-saves-<game>/`: `<player>-<player and slot>-<slot>.<kind>`, the first two as hashes.
 #[derive(Clone)]
 pub(crate) struct Store {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     /// The achievements that wait, a file from before this folder.
     queue: PathBuf,
 }
@@ -1023,17 +1066,22 @@ pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 /// In a file that couldn't be removed: there's nothing in it.
 const GONE: &str = "gone\n";
 
+/// The same, where a save couldn't be written over another one: Partii may not have that.
+const NOT_KEPT: &str = "gone\nnot kept\n";
+
 /// Remove a file, or at least what's in it, also on a full disk (it needs no new space).
 fn remove(path: &Path) {
     power(path);
     if std::fs::remove_file(path).is_err() && path.exists() {
-        let f = std::fs::OpenOptions::new().write(true).open(path);
-        let _ = f.and_then(|mut f| {
-            f.write_all(GONE.as_bytes())?;
-            f.sync_all()
-        });
+        let _ = empty(path, GONE);
     }
     power(path);
+}
+
+fn empty(path: &Path, why: &str) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.write_all(why.as_bytes())?;
+    f.sync_all()
 }
 
 impl Store {
@@ -1143,7 +1191,9 @@ impl Store {
                     }
                 };
                 if text.starts_with(GONE) {
-                    let _ = std::fs::remove_file(&path);
+                    if !text.starts_with(NOT_KEPT) {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     continue;
                 }
                 let Some(mut k) = checked(&text)
@@ -1279,7 +1329,7 @@ impl Store {
     }
 
     /// Did an account play here that isn't this player? (A list that can't be read may have had one.)
-    fn may_be_anothers(&self, player: &str) -> bool {
+    pub(crate) fn may_be_anothers(&self, player: &str) -> bool {
         if player.is_empty() || player == crate::DEVICE {
             return false;
         }
@@ -1633,7 +1683,7 @@ impl Store {
             let Some(seen) = seen else { return Ok(()) };
             let body = serde_json::to_string(&seen)?;
             let _one = self.locked(DISK_WAIT);
-            if lock(st).forgotten.is_some() {
+            if lock(st).forgotten.is_some() || self.gave_files(st) {
                 return Ok(());
             }
             let done = write_whole(&path, &with_sum(&body));
@@ -1650,6 +1700,17 @@ impl Store {
         };
         let _one = self.locked(DISK_WAIT);
         if lock(st).forgotten.is_some() {
+            return Ok(());
+        }
+        if self.gave_files(st) {
+            // Partii has it (or never will): nobody shall send it again. One that waits stays, and so
+            // does one that lost and isn't put aside: the next account finds out by itself.
+            let mine = ours.get(key).copied();
+            let done = !lock(st).kept.iter().any(|k| Some(k.id) == mine);
+            if done && mine.is_some() && Store::kept_in(&path).map(|k| k.id) == mine {
+                remove(&path);
+                ours.remove(key);
+            }
             return Ok(());
         }
         if let (true, Some(now)) = (conflict, find(&lock(st))) {
@@ -1689,26 +1750,53 @@ impl Store {
             }
             return Ok(());
         };
+        if !conflict && ours.get(key) == Some(&now.id) && self.taken(&path, &now) {
+            // Not back into the file: `send_one` finds out.
+            return Ok(());
+        }
         let last_wins = lock(st).last_wins.contains(slot);
         let other = there.filter(|k| k.id != now.id && !now.knows.contains(&k.id));
         if let Some(mut other) = other.filter(|_| !last_wins) {
             other.waited = true;
-            ours.insert(key.clone(), other.id);
-            let mut s = lock(st);
-            if !conflict && merge.is_some() {
-                let k = s
-                    .kept
-                    .iter_mut()
-                    .find(|k| !k.conflict && k.player == *player && k.slot == *slot);
-                // One such at a time: with one there already, that's the older of the two.
-                if let Some(k) = k.filter(|k| k.unseen.is_none()) {
-                    (k.unseen, k.both) = (Some(Box::new(other)), None);
+            let id = other.id;
+            match merge.filter(|_| !conflict) {
+                Some(merge) => {
+                    let other = one(merge, other);
+                    let mut there = now.unseen;
+                    loop {
+                        // One such at a time: with one there already, both of them in one. The merge
+                        // runs outside the lock.
+                        let mut both = other.clone();
+                        let old = there
+                            .map(|old| *old)
+                            .filter(|old| !both.knows.contains(&old.id));
+                        let had = old.as_ref().map(|old| old.id);
+                        if let Some(old) = old {
+                            join(merge, &mut both, old);
+                        }
+                        let mut s = lock(st);
+                        let k = s
+                            .kept
+                            .iter_mut()
+                            .find(|k| !k.conflict && k.player == *player && k.slot == *slot);
+                        // Partii has it by now: the other one stays where it is.
+                        let Some(k) = k else { return Ok(()) };
+                        let new = k.unseen.as_ref().map(|old| old.id);
+                        if new.is_none()
+                            || new == had
+                            || new.is_some_and(|id| both.knows.contains(&id))
+                        {
+                            (k.unseen, k.both) = (Some(Box::new(both)), None);
+                            break;
+                        }
+                        there = k.unseen.clone();
+                    }
                 }
-            } else if !conflict {
-                s.lost(other);
+                None if !conflict => lock(st).lost(other),
+                // (Of two that lost, the newest is kept.)
+                None => {}
             }
-            // (Of two that lost, the newest is kept.)
-            drop(s);
+            ours.insert(key.clone(), id);
             let now = find(&lock(st));
             let done = self.write(&path, key, now, ours);
             self.not_forgotten(st, player, &path);
@@ -1717,6 +1805,38 @@ impl Store {
         let done = self.write(&path, key, Some(now), ours);
         self.not_forgotten(st, player, &path);
         done
+    }
+
+    /// The game let go of this account, and the next one has the files (`runs.rs`). Asked with the
+    /// folder locked: the next one reads them with the lock too.
+    fn gave_files(&self, st: &Mutex<State>) -> bool {
+        crate::runs::of(st).gave_files()
+    }
+
+    /// This process put the save there, or found it there, and it isn't there any more. Then another
+    /// account of this game, in this process or another, got it to Partii, or has taken it in: nobody
+    /// writes over a save that he doesn't know.
+    fn gone(&self, st: &Mutex<State>, k: &KeptSave) -> bool {
+        let key = (k.player.clone(), k.slot.clone(), Kind::Wait);
+        let there = lock(st).ours.get(&key) == Some(&k.id);
+        there && self.taken(&self.path(&key), k)
+    }
+
+    fn taken(&self, path: &Path, k: &KeptSave) -> bool {
+        // (With another save in it, they had to get that one there too.)
+        if k.unseen.is_some() {
+            return false;
+        }
+        match Store::read(path) {
+            Ok(text) if text.starts_with(NOT_KEPT) => false,
+            Ok(text) if text.starts_with(GONE) => true,
+            Ok(text) => {
+                let there = checked(&text).and_then(|b| serde_json::from_str::<KeptSave>(b).ok());
+                there.is_some_and(|there| there.id != k.id)
+            }
+            // (Not when the whole folder is gone.)
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound && self.dir.join("lock").exists(),
+        }
     }
 
     /// `forget_player` doesn't wait for long: a file written meanwhile goes again.
@@ -1734,7 +1854,13 @@ impl Store {
         ours: &mut HashMap<Key, u64>,
     ) -> std::io::Result<()> {
         let Some(k) = k else { return Ok(()) };
-        write_whole(path, &with_sum(&serde_json::to_string(&k)?))?;
+        // (Only a file that's written says which save is there.)
+        ours.remove(key);
+        let done = replace(path, &with_sum(&serde_json::to_string(&k)?));
+        if done.is_err() && path.exists() {
+            let _ = empty(path, NOT_KEPT);
+        }
+        done?;
         ours.insert(key.clone(), k.id);
         Ok(())
     }
@@ -1850,8 +1976,14 @@ pub(crate) fn disk(
         {
             let mut s = lock(st);
             s.writing = false;
+            s.ours.clone_from(&ours);
             if s.dirty.is_empty() {
                 s.quit_waited = Duration::ZERO;
+                if failed.is_empty() {
+                    let run = s.run.clone();
+                    drop(s);
+                    run.written();
+                }
             }
         }
         tries = if failed.is_empty() && !unlocks {

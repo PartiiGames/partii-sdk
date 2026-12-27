@@ -71,6 +71,10 @@ fn with_session<R>(
 ) -> R {
     // Again only with a renewed token, and that happens once.
     for _ in 0..2 {
+        if crate::runs::of(st).has_next() {
+            let why = "the game let go of this account";
+            return over(json!({ "ok": false, "error": { "code": "let_go", "message": why } }));
+        }
         let now = match live(c, st) {
             Ok(now) => now,
             Err(answer) => return over(answer),
