@@ -178,6 +178,10 @@ struct State {
     player_change: Option<PlayerChange>,
     /// A "Sign in through Steam" page to open in the browser.
     browser_url: Option<String>,
+    /// The code of the `browser_login` that's waiting for the player.
+    browser_code: Option<BrowserCode>,
+    /// Which sign-in through the browser counts: a later one, or `cancel_browser_login`, ends it.
+    browser_try: u64,
     /// SKUs owned ("full", …); None until known (fresh install offline).
     owns: Option<Vec<String>>,
     /// slot → (rev, JSON text) as the platform has it.
@@ -325,6 +329,24 @@ pub enum PlayerChange {
     PlayerGone,
 }
 
+/// What a game shows while a `browser_login` waits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserCode {
+    /// Like "BCDF-2345". The page shows the same one.
+    pub code: String,
+    /// Where to type it by hand, on a phone or another computer.
+    pub verify_url: String,
+}
+
+impl State {
+    /// Whatever sign-in through the browser was waiting doesn't count any more.
+    fn next_browser_try(&mut self) -> u64 {
+        (self.browser_url, self.browser_code) = (None, None);
+        self.browser_try += 1;
+        self.browser_try
+    }
+}
+
 enum Job {
     /// The game wrote this slot; the content is in `State::kept`.
     Write(String),
@@ -336,6 +358,8 @@ enum Job {
     Receipt(Value),
     /// Carries a sender for the poller, held only while it polls.
     SteamBrowser(Sender<Job>),
+    /// `browser_login`: the platform, and its `State::browser_try`.
+    Browser(String, u64, Sender<Job>),
     /// Signed in elsewhere (the browser poller, the buy sheet): the sign-in's answer, and who played
     /// when it began.
     SignedIn(Value, session::Before),
@@ -1080,6 +1104,11 @@ impl Account {
                         match rx.recv_timeout(left) {
                             // It's kept, and goes with the others.
                             Ok(Job::Write(_)) => {}
+                            // Said at once: no page opens by itself once Partii is back.
+                            Ok(job @ Job::Browser(..)) => {
+                                let why = lock(&shared).error.clone().unwrap_or_default();
+                                refuse(job, &shared, "offline", &why);
+                            }
                             Ok(job) => later.push_back(job),
                             Err(RecvTimeoutError::Timeout) => break,
                             // The game let go of the account: what it queued is still sent.
@@ -1406,6 +1435,50 @@ impl Account {
                                 Err(e) => lock(&shared).login = Some(Err(e.message)),
                             }
                         }
+                        Job::Browser(platform, this, jobs) => {
+                            let (c, before) = session::to_sign_in(&c, &shared, &store, true);
+                            let ask = json!({ "game": cfg.game, "platform": platform });
+                            let start = |c: &Client| {
+                                c.json("playersBrowserLoginStart", &[], Some(ask.clone()))
+                            };
+                            let nobody = Client {
+                                player_token: None,
+                                ..c.clone()
+                            };
+                            let mut out = start(&c);
+                            // Somebody with an account signs in as another: nothing of theirs goes along.
+                            if matches!(&out, Ok(v) if v["error"]["code"] == "not_a_guest") {
+                                out = start(&nobody);
+                            }
+                            let why = match out {
+                                Ok(v) if v["ok"] == true => {
+                                    let mut s = lock(&shared);
+                                    if s.browser_try != this {
+                                        continue;
+                                    }
+                                    let text = |name: &str| {
+                                        v[name].as_str().unwrap_or_default().to_string()
+                                    };
+                                    s.browser_url = Some(text("url"));
+                                    s.browser_code = Some(BrowserCode {
+                                        code: text("code_display"),
+                                        verify_url: text("verify_url"),
+                                    });
+                                    drop(s);
+                                    let ps = shared.clone();
+                                    std::thread::spawn(move || {
+                                        poll_code_login(nobody, before, &v, this, ps, jobs)
+                                    });
+                                    continue;
+                                }
+                                Ok(v) => v["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("sign-in refused")
+                                    .to_string(),
+                                Err(e) => e.message,
+                            };
+                            browser_over(&shared, this, why);
+                        }
                         Job::SignedIn(v, before) => {
                             if v["player_token"].as_str().is_none_or(str::is_empty) {
                                 lock(&shared).login = Some(Err("sign-in refused".into()));
@@ -1513,6 +1586,7 @@ impl Account {
         }
         let mut s = lock(&self.st);
         (s.login, s.stays_apart) = (None, None);
+        s.next_browser_try();
         drop(s);
         let _ = self.jobs.send(Job::Login(body));
     }
@@ -1586,10 +1660,35 @@ impl Account {
     pub fn steam_browser_login(&self) {
         let mut s = lock(&self.st);
         (s.login, s.stays_apart) = (None, None);
-        s.browser_url = None;
+        s.next_browser_try();
         drop(s);
         let _ = self.jobs.send(Job::SteamBrowser(self.jobs.clone()));
     }
+    /// Sign in on Partii's own page in the browser, with whatever the player's account signs in with:
+    /// the game never handles an email code or a password. For a game that wasn't started from the
+    /// Partii app. `platform`: `"desktop"`, `"ios"`, `"android"` or `"console"`.
+    ///
+    /// Open the URL from `take_browser_url`, and show `browser_code` while it's there: the page asks
+    /// the player to compare it. The outcome arrives via `take_login`, 10 minutes later at most. A
+    /// guest's progress goes along, as with `login`.
+    pub fn browser_login(&self, platform: &str) {
+        let mut s = lock(&self.st);
+        (s.login, s.stays_apart) = (None, None);
+        let this = s.next_browser_try();
+        drop(s);
+        let job = Job::Browser(platform.to_string(), this, self.jobs.clone());
+        let _ = self.jobs.send(job);
+    }
+    /// The code to show while a `browser_login` waits for the player. None: none is waiting.
+    pub fn browser_code(&self) -> Option<BrowserCode> {
+        lock(&self.st).browser_code.clone()
+    }
+    /// The player closed the sign-in: stop waiting for `browser_login`. `take_login` says nothing
+    /// then, unless they had just said yes on the page: that sign-in still counts.
+    pub fn cancel_browser_login(&self) {
+        lock(&self.st).next_browser_try();
+    }
+    /// The URL to open for `browser_login` or `steam_browser_login`, once.
     pub fn take_browser_url(&self) -> Option<String> {
         lock(&self.st).browser_url.take()
     }
@@ -2120,6 +2219,70 @@ fn poll_browser_login(
     s.login = Some(Err("Steam sign-in wasn't finished in time".into()));
 }
 
+/// A `browser_login` that didn't sign anybody in: why, unless it doesn't count any more.
+fn browser_over(st: &Mutex<State>, this: u64, why: String) {
+    let mut s = lock(st);
+    if s.browser_try == this {
+        s.next_browser_try();
+        s.login = Some(Err(why));
+    }
+}
+
+/// Wait for the player's yes on Partii's page, as often as Partii says, on a thread of its own.
+fn poll_code_login(
+    c: Client,
+    before: session::Before,
+    started: &Value,
+    this: u64,
+    st: Arc<Mutex<State>>,
+    jobs: Sender<Job>,
+) {
+    let every = |v: &Value| v["interval_s"].as_f64().map(|s| s.clamp(0.0, 60.0));
+    let poll = started["poll_token"].as_str().unwrap_or_default();
+    let mut wait = every(started).unwrap_or(5.0);
+    let lasts = started["expires_in"].as_f64().unwrap_or(600.0);
+    // (A yes in the last second is still there a little later.)
+    let until = Instant::now() + Duration::from_secs_f64(lasts.clamp(0.0, 3600.0) + 60.0);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_secs_f64(wait));
+        if lock(&st).browser_try != this {
+            return;
+        }
+        let ask = json!({ "poll_token": poll });
+        let Ok(v) = c.json("playersBrowserLoginPoll", &[], Some(ask)) else {
+            continue;
+        };
+        match v["status"].as_str() {
+            Some("pending") => wait = every(&v).unwrap_or(wait),
+            Some("approved") => {
+                let mut s = lock(&st);
+                // Partii gives it out once, and the guest is part of the account by now. Only if
+                // somebody else signed in here in this very moment, they stay.
+                if s.browser_try == this || before.still_plays(&s) {
+                    if s.browser_try == this {
+                        s.next_browser_try();
+                    }
+                    drop(s);
+                    let _ = jobs.send(Job::SignedIn(v, before));
+                }
+                return;
+            }
+            Some("denied") => {
+                let why = v["message"].as_str().unwrap_or("The sign-in was refused.");
+                return browser_over(&st, this, why.into());
+            }
+            Some(_) => break,
+            // Too soon, or Partii is busy.
+            None => wait = every(&v["error"]).unwrap_or(wait),
+        }
+    }
+    browser_over(
+        &st,
+        this,
+        "The sign-in wasn't finished in time. Try again.".into(),
+    );
+}
+
 fn fetch(c: &Client, game: &str, st: &Mutex<State>, slot: &str) {
     if let Ok(v) = json_as(c, st, "savesGet", &[("game", game), ("slot", slot)], None) {
         if v["ok"] == true {
@@ -2204,6 +2367,7 @@ fn refuse(job: Job, st: &Mutex<State>, code: &str, message: &str) {
     let (code, message) = (code.to_string(), message.to_string());
     match job {
         Job::Login(_) | Job::SteamBrowser(_) => lock(st).login = Some(Err(message)),
+        Job::Browser(_, this, _) => browser_over(st, this, message),
         Job::Checkout => lock(st).checkout = Some(Err(message)),
         Job::Receipt(_) => lock(st).receipt = Some(Err((code, message))),
         Job::Buy {
@@ -5376,9 +5540,13 @@ mod tests {
     }
 
     fn world(w: &Shared) -> (String, Arc<Mutex<Vec<String>>>) {
+        fake(answers_of(w))
+    }
+
+    fn answers_of(w: &Shared) -> impl Fn(&str, &str, &Value) -> (u16, Value) + Send + 'static {
         let w = w.clone();
         let up = partii(w.lock().unwrap().cloud.clone(), false);
-        fake(move |call, token, body| {
+        move |call, token, body| {
             let mut w = w.lock().unwrap();
             let name = |t: &str| {
                 if let Some(id) = token_player(t) {
@@ -5476,7 +5644,7 @@ mod tests {
             }
             drop(w);
             up(call, &format!("pt_{}", name(token)), body)
-        })
+        }
     }
 
     impl Account {
@@ -5489,6 +5657,181 @@ mod tests {
             let (kept, _) = self.files.load();
             kept.iter().filter(|k| k.player == player).count()
         }
+    }
+
+    /// Partii's page: what the polls answer one after the other (the last one stays), and what the
+    /// game's calls brought: (path, token). `{"yes": name}` is that player's yes.
+    type Page = Arc<Mutex<(Vec<Value>, Vec<(String, String)>)>>;
+    fn page(w: &Shared, answers: &[Value]) -> (Page, String) {
+        let page: Page = Arc::new(Mutex::new((answers.to_vec(), vec![])));
+        let (it, up) = (page.clone(), answers_of(w));
+        let started = Mutex::new(String::new());
+        let (edge, _) = fake(move |call, token, body| {
+            let Some(what) = call.strip_prefix("POST /v1/players/browser-login/") else {
+                return up(call, token, body);
+            };
+            let mut p = it.lock().unwrap();
+            p.1.push((what.to_string(), token.to_string()));
+            if what == "start" {
+                assert_eq!(body, &json!({ "game": "g", "platform": "desktop" }));
+                if token_player(token).as_deref() == Some("p_ada") || token.starts_with("pt_ada") {
+                    return no(409, "not_a_guest");
+                }
+                *started.lock().unwrap() = token.to_string();
+                let v = json!({ "ok": true, "code": "BCDF2345", "code_display": "BCDF-2345",
+                    "url": "http://127.0.0.1:9/link?code=BCDF2345", "verify_url": "http://127.0.0.1:9/link",
+                    "poll_token": "bp_x", "interval_s": 0.02, "expires_in": 600 });
+                return (200, v);
+            }
+            assert_eq!((token, body["poll_token"].as_str()), ("-", Some("bp_x")));
+            let mut v = p.0[0].clone();
+            if p.0.len() > 1 {
+                p.0.remove(0);
+            }
+            if let Some(who) = v["yes"].as_str() {
+                let guest = started.lock().unwrap().clone();
+                v = up("POST /v1/players/login", &guest, &json!({ "who": who })).1;
+                v["status"] = json!("approved");
+            }
+            (if v["ok"] == true { 200 } else { 429 }, v)
+        });
+        (page, edge)
+    }
+
+    fn pending() -> Value {
+        json!({ "ok": true, "status": "pending", "interval_s": 0.02 })
+    }
+
+    fn calls(p: &Page, what: &str) -> usize {
+        let p = p.lock().unwrap();
+        p.1.iter().filter(|(path, _)| path == what).count()
+    }
+
+    fn code() -> Option<BrowserCode> {
+        Some(BrowserCode {
+            code: "BCDF-2345".into(),
+            verify_url: "http://127.0.0.1:9/link".into(),
+        })
+    }
+
+    #[test]
+    fn a_yes_on_partiis_page_signs_in_and_the_guests_progress_comes_along() {
+        let w = Shared::default();
+        let (p, edge) = page(&w, &[pending()]);
+        let a = play(&new_dir("bl-yes"), &edge, None, None);
+        a.write_save("progress", r#"{"level":3}"#);
+        until("saved", || a.pending_writes() == 0);
+        assert_eq!(a.browser_code(), None);
+        a.browser_login("desktop");
+        until("the code", || a.browser_code().is_some());
+        assert_eq!(a.browser_code(), code());
+        let url = a.take_browser_url();
+        assert_eq!(
+            url.as_deref(),
+            Some("http://127.0.0.1:9/link?code=BCDF2345")
+        );
+        // Once; the code stays while it waits, and the game goes on as the guest.
+        assert_eq!(a.take_browser_url(), None);
+        until("polls", || calls(&p, "poll") > 2);
+        assert_eq!((a.browser_code(), a.take_login()), (code(), None));
+        assert_eq!(a.is_guest(), Some(true));
+        // "Too soon" is no answer.
+        let slow = json!({ "ok": false, "error": { "code": "slow_down", "message": "x", "interval_s": 0.05 } });
+        p.lock().unwrap().0 = vec![slow, pending(), json!({ "yes": "bob" })];
+        until("login", || a.take_login() == Some(Ok(())));
+        assert_eq!((a.browser_code(), a.is_guest()), (None, Some(false)));
+        assert_eq!(cloud_of(&w, "p_bob/progress"), Some(json!({ "level": 3 })));
+        let start = p.lock().unwrap().1[0].clone();
+        assert!(token_player(&start.1).unwrap_or(start.1).contains("guest1"));
+    }
+
+    #[test]
+    fn a_no_and_a_code_that_ran_out_say_so_and_the_guest_plays_on() {
+        let no = json!({ "ok": true, "status": "denied", "reason": "denied", "message": "Not this time." });
+        let late = json!({ "ok": true, "status": "expired" });
+        for (name, answer, says) in [
+            ("bl-no", no, "Not this time."),
+            (
+                "bl-late",
+                late,
+                "The sign-in wasn't finished in time. Try again.",
+            ),
+        ] {
+            let w = Shared::default();
+            let (p, edge) = page(&w, &[pending(), answer]);
+            let a = play(&new_dir(name), &edge, None, None);
+            a.browser_login("desktop");
+            let mut said = None;
+            until("login", || {
+                said = a.take_login();
+                said.is_some()
+            });
+            assert_eq!(said, Some(Err(says.into())));
+            assert_eq!((a.browser_code(), a.take_browser_url()), (None, None));
+            assert_eq!(a.is_guest(), Some(true));
+            // And it asks no more.
+            let polls = calls(&p, "poll");
+            settle(200);
+            assert_eq!(calls(&p, "poll"), polls);
+        }
+    }
+
+    #[test]
+    fn somebody_signed_in_changes_account_and_brings_nothing() {
+        let w = Shared::default();
+        let (p, edge) = page(&w, &[json!({ "yes": "bob" })]);
+        let a = play(&new_dir("bl-other"), &edge, None, None);
+        sign_in(&a, "ada");
+        a.write_save("progress", r#"{"level":7}"#);
+        until("saved", || a.pending_writes() == 0);
+        a.browser_login("desktop");
+        until("login", || a.take_login() == Some(Ok(())));
+        let starts = p.lock().unwrap().1.clone();
+        let starts = Vec::from_iter(starts.iter().filter(|c| c.0 == "start").map(|c| c.1 == "-"));
+        assert_eq!(starts, [false, true]);
+        assert_eq!(cloud_of(&w, "p_ada/progress"), Some(json!({ "level": 7 })));
+        assert_eq!(cloud_of(&w, "p_bob/progress"), None);
+    }
+
+    #[test]
+    fn only_the_last_sign_in_counts_and_a_closed_one_is_quiet() {
+        let w = Shared::default();
+        let (p, edge) = page(&w, &[pending()]);
+        let a = play(&new_dir("bl-close"), &edge, None, None);
+        a.browser_login("desktop");
+        until("polls", || calls(&p, "poll") > 1);
+        a.cancel_browser_login();
+        assert_eq!((a.browser_code(), a.take_browser_url()), (None, None));
+        settle(200);
+        let polls = calls(&p, "poll");
+        settle(200);
+        assert_eq!((calls(&p, "poll"), a.take_login()), (polls, None));
+        // Another way in while the page waits: that one counts, and the page's yes isn't asked for.
+        a.browser_login("desktop");
+        until("polls", || calls(&p, "poll") > polls + 1);
+        sign_in(&a, "cleo");
+        assert_eq!(a.browser_code(), None);
+        settle(200);
+        p.lock().unwrap().0 = vec![json!({ "yes": "bob" })];
+        settle(200);
+        assert_eq!((a.take_login(), keys_of(&w, "bob").len()), (None, 0));
+    }
+
+    #[test]
+    fn without_partii_the_browser_sign_in_says_why() {
+        let w = Shared::default();
+        let (_, edge) = page(&w, &[pending()]);
+        let dir = new_dir("bl-off");
+        drop(play(&dir, &edge, None, None));
+        let a = launch(&dir, OFFLINE, None);
+        a.browser_login("desktop");
+        let mut said = None;
+        until("login", || {
+            said = a.take_login();
+            said.is_some()
+        });
+        assert!(matches!(said, Some(Err(why)) if !why.is_empty()));
+        assert_eq!((a.browser_code(), a.take_browser_url()), (None, None));
     }
 
     fn sign_in(a: &Account, who: &str) {

@@ -264,6 +264,11 @@ impl Before {
         along && self.device
     }
 
+    /// Nobody else plays by now.
+    pub(crate) fn still_plays(&self, s: &State) -> bool {
+        self.player == s.player_id
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         self.live
     }

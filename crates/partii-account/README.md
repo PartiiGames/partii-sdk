@@ -6,7 +6,7 @@ License: MIT OR Apache-2.0.
 
 Saves are JSON slots: `read_save` once the account is ready (and again when `take_save_changed` names the slot), `write_save` when something changes, and a `merge` for two devices that played at once.
 
-Signing in: `login` (Steam, an email code, …) or `steam_browser_login`, then ask each frame how it went. Sometimes the player who was here stays a player of its own; then `take_kept` has a sentence to show.
+Signing in: `browser_login` (Partii's own page), `login` (Steam, an email code, …) or `steam_browser_login`, then ask each frame how it went. Sometimes the player who was here stays a player of its own; then `take_kept` has a sentence to show.
 
 ```rust
 match acct.take_login() {
@@ -18,6 +18,21 @@ match acct.take_login() {
     None => {} // not answered yet
 }
 ```
+
+A game that wasn't started from the Partii app best signs in with `browser_login`: the player says yes on Partii's page, and the game never handles an email code or a password. Open the page once, and show the code while it's there, so the player can compare it:
+
+```rust
+acct.browser_login("desktop"); // or "ios", "android", "console"
+// Each frame, beside take_login:
+if let Some(url) = acct.take_browser_url() {
+    open_in_browser(&url);
+}
+if let Some(b) = acct.browser_code() {
+    show(&format!("Is this the code on the page? {}", b.code));
+}
+```
+
+`cancel_browser_login` is for the button that closes it. The code works for 10 minutes; then `take_login` says so.
 
 A sign-in can end in the middle of a game, when the player signs out everywhere from another device. The kit notices once, sends nothing more as them, and shows nothing itself; the game says it:
 
