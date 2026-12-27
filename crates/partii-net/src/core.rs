@@ -73,6 +73,14 @@ pub const JOIN_RETRY_MS: f64 = 250.0;
 /// takes it says `leave_ack: true` in its welcome, acks a `leave` with
 /// `left`/`code`, and takes `POST /v1/leave`.
 pub const LEAVE_ACK_CAP: &str = "leave_ack";
+/// This engine reads why its room went from the welcome (`closed`) after a drop (PROTOCOL.md "Connecting").
+pub const CLOSED_CAP: &str = "closed";
+/// [`Event::ClosedWhy`]'s code when the room isn't open to this player.
+pub const NOT_OPEN: &str = "not_open";
+/// The one sentence that goes with [`NOT_OPEN`].
+pub const NOT_OPEN_SAYS: &str = "This isn't open to you right now. You can find out more on partii.games.";
+/// The codes of a closing that a game may act on. Everything else is one answer: `not_open`.
+const SAID_AS_IS: [&str; 7] = ["removed", "account_needed", "test_room", "test_account", "rate_limited", "try_again", "internal"];
 /// How long `leave` waits for the edge's ack on the socket before it sends
 /// the same leave once as `POST /v1/leave`.
 pub const LEAVE_ACK_MS: f64 = 300.0;
@@ -322,8 +330,19 @@ pub enum Event {
     /// `kicked`, `version_mismatch`, `expired` (the session was forgotten
     /// while offline) or `timeout` (it said `away` and wasn't back in time,
     /// its socket still up: the seat went; join again for a new one).
+    /// When Partii also says why, [`Event::ClosedWhy`] comes right before it.
     RoomClosed {
         reason: String,
+    },
+    /// Comes right before the `RoomClosed` that it's about (`reason: "kicked"`), when there's more
+    /// to say. `code` is for the game, `message` a sentence to show the player: `removed` (the
+    /// host removed them), or `not_open` (this room isn't open to this player), always with the
+    /// same sentence; Partii's own page tells the player more. Most closings don't have it. It may
+    /// be the last event of one `poll` and the `RoomClosed` the first of the next. (The web
+    /// engine's JSON has `code` and `message` on `room_closed` itself instead.)
+    ClosedWhy {
+        code: String,
+        message: String,
     },
     /// The first usable path to this member is up.
     PeerConnected {
@@ -344,6 +363,26 @@ pub enum Event {
     Error {
         message: String,
     },
+}
+
+/// Events as the web engine's JSON array: `code` and `message` are on the `room_closed` they're about.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn events_json(events: &[Event]) -> String {
+    let mut why = None;
+    let mut out = Vec::with_capacity(events.len());
+    for e in events {
+        if let Event::ClosedWhy { code, message } = e {
+            why = Some((code, message));
+            continue;
+        }
+        let Ok(mut v) = serde_json::to_value(e) else { continue };
+        if let (Event::RoomClosed { .. }, Some((code, message))) = (e, why.take()) {
+            v["code"] = code.as_str().into();
+            v["message"] = message.as_str().into();
+        }
+        out.push(v);
+    }
+    Value::Array(out).to_string()
 }
 
 /// What the driver must do.
@@ -1219,6 +1258,8 @@ impl Core {
         caps.push(RELAY_MULTI_CAP);
         // A leave the edge acks, with POST /v1/leave behind it (PROTOCOL.md "Leaving").
         caps.push(LEAVE_ACK_CAP);
+        // What closed the room while we were away comes in the welcome (`closed`).
+        caps.push(CLOSED_CAP);
         let mut hello = json!({"t": "hello", "v": 1, "key": self.cfg.key, "client": self.cfg.client, "caps": caps, "fresh": !self.ever_up});
         if let Some(t) = &self.cfg.player_token {
             hello["player_token"] = json!(t);
@@ -1354,12 +1395,7 @@ impl Core {
                     self.room_changed(&m["room"], now);
                 }
             }
-            "room_closed" => {
-                self.left_room();
-                self.emit(Event::RoomClosed {
-                    reason: m["reason"].as_str().unwrap_or("ended").into(),
-                });
-            }
+            "room_closed" => self.closed(&m),
             "signal" => {
                 let from = m["from"].as_u64().unwrap_or(0) as u16;
                 self.on_signal(from, &m["data"], now);
@@ -1778,12 +1814,17 @@ impl Core {
                 for mid in self.peers.keys().copied().collect::<Vec<_>>() {
                     self.kick_unopened(mid, now);
                 }
+            } else if m["closed"].is_object() {
+                // Why the room went while we were away: said in the welcome (caps: `closed`).
+                self.closed(&m["closed"]);
             } else if self.room.is_some() {
                 self.left_room();
                 self.emit(Event::RoomClosed {
                     reason: "expired".into(),
                 });
             }
+        } else if m["closed"].is_object() {
+            self.closed(&m["closed"]);
         } else if self.room.is_some() {
             // The edge forgot us (grace ran out): the room is gone for us.
             self.left_room();
@@ -1794,6 +1835,23 @@ impl Core {
         let relay = self.relay.clone();
         self.emit(Event::Online { resumed, relay });
         self.pump_queued(None);
+    }
+
+    /// Out of the room, as the edge's `room_closed` (or the welcome's `closed`) says it.
+    fn closed(&mut self, m: &Value) {
+        self.left_room();
+        let mut reason = m["reason"].as_str().unwrap_or("ended");
+        if let Some(code) = m["code"].as_str() {
+            let said = SAID_AS_IS.contains(&code);
+            if !said {
+                reason = "kicked";
+            }
+            self.emit(Event::ClosedWhy {
+                code: if said { code } else { NOT_OPEN }.into(),
+                message: if said { m["message"].as_str().unwrap_or_default() } else { NOT_OPEN_SAYS }.into(),
+            });
+        }
+        self.emit(Event::RoomClosed { reason: reason.into() });
     }
 
     fn reply(&mut self, m: &Value, now: f64) {

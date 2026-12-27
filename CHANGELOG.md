@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.7 (not out yet)
+
+`partii-net` 0.3.1, `bevy_partii` 0.4.7 and `partii` 0.4.1. No game has to change anything to update.
+
+- `partii-net`: **more about a closed room.** The new `Event::ClosedWhy { code, message }` comes right before `RoomClosed` when there's more to say. `removed`: the host removed this player. `not_open`: the room isn't open to them; Partii's own page tells the player more. `code` is for the game, `message` is a sentence to show the player. `RoomClosed` is as it was, and a game that doesn't know the new event compiles and runs as before. The web engine has `code` and `message` on `room_closed` itself.
+
+    ```rust
+    Event::ClosedWhy { message, .. } => why = Some(message),
+    Event::RoomClosed { reason } => show_menu(why.take().unwrap_or(reason)),
+    ```
+- `partii-net`: a room that closed while the connection was down says its real reason once. Until now a game heard `expired` first, and then sometimes the real one as a second `RoomClosed`.
+
 ## 0.4.6 (2026-12-27)
 
 **If your game uses `partii-account`, update to this version.** It has everything 0.4.4 and 0.4.5 have.

@@ -1003,7 +1003,7 @@ impl WebEngine {
 
     /// Events since the last call, as a JSON array.
     pub fn poll(&self) -> String {
-        serde_json::to_string(&self.e.poll()).unwrap_or_else(|_| "[]".into())
+        crate::core::events_json(&self.e.poll())
     }
 
     pub fn create(&self, game: &str, max_members: u32, kind: &str, name: &str, meta: &str) -> u32 {

@@ -51,6 +51,7 @@ engine.create_with("mygame", "game", "Host", meta, json!({"max_members": 8, "top
 - **Sends in a star.** A member's `BROADCAST` reaches the host only. A send from a member to another member has no link to go on: it is dropped and `Event::Error` says so (once per member per room). Send to the host and have the game forward it. The host sends to anyone.
 - **Switching.** The host can switch a running room with `update(json!({"topology": "star"}))` (or `"mesh"`); members follow. A host page that reloads as a fresh engine is back on a mesh until it sends that update.
 - **Host migration.** partii's edge doesn't migrate hosts: when the host leaves, the room closes (`RoomClosed { reason: "host_left" }`, or `"host_lost"` while it may reclaim the code). Should a room ever name a new host (`room_updated` with another `host`), the star rebuilds around it: the new host links to everyone, the others to it only.
+- **Why the room closed.** `RoomClosed { reason }` says what happened (`kicked`, `host_left`, …). When there's more to say, `ClosedWhy { code, message }` comes right before it (`removed`: the host removed this player; `not_open`: the room isn't open to them; Partii's own page tells the player more): keep `message` and show it on your menu. In the web engine's JSON both are fields of `room_closed`.
 - `engine.stats()["topology"]` says which one an engine follows; `Core::topology()` / `Core::linked(mid)` too.
 
 Native builds use tokio; `wasm32` builds use the browser's WebSocket and WebRTC.

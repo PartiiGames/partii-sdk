@@ -764,7 +764,7 @@ fn hello_says_fresh_only_before_the_first_welcome() {
     c.on_socket_open(0.0);
     let h = texts(&c.drain());
     assert_eq!(h[0]["fresh"], true);
-    assert_eq!(h[0]["caps"], json!(["reset", "net_stats", "relay_multi", "leave_ack"]), "the away grace is opt-in");
+    assert_eq!(h[0]["caps"], json!(["reset", "net_stats", "relay_multi", "leave_ack", "closed"]), "the away grace is opt-in");
     c.on_text(
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[]}"#,
         1.0,
@@ -827,7 +827,7 @@ fn hello_opts_in_to_away_only_when_asked() {
     c.cfg.away = true;
     c.tick(0.0);
     c.on_socket_open(0.0);
-    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "away", "net_stats", "relay_multi", "leave_ack"]));
+    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "away", "net_stats", "relay_multi", "leave_ack", "closed"]));
     // The web engine's JSON config may leave every optional field out; away is off then.
     let cfg: Config = serde_json::from_str(r#"{"edge":"https://e","key":"pk"}"#).unwrap();
     assert!(!cfg.away && !cfg.no_webrtc && cfg.conn.is_empty());
@@ -984,6 +984,102 @@ fn away_by_hint_past_the_grace_closes_the_room_with_timeout() {
     c.on_text(r#"{"t":"room_closed","reason":"timeout"}"#, 6000.0);
     assert_eq!(events(&c.drain()), vec![Event::RoomClosed { reason: "timeout".into() }]);
     assert!(c.room().is_none() && c.link(1).is_none() && c.away_hold().is_none());
+}
+
+/// Back after a drop: the welcome has no room, and says what closed it.
+fn back_to_closed(c: &mut Core, resumed: bool, closed: &Value) {
+    c.on_socket_closed(2.0);
+    c.tick(2000.0);
+    c.on_socket_open(2000.0);
+    c.drain();
+    c.on_text(&json!({"t": "welcome", "resumed": resumed, "relay": "ws", "ice_servers": [], "closed": closed}).to_string(), 2001.0);
+}
+
+#[test]
+fn why_the_room_closed_comes_right_before_it_and_only_when_the_edge_says_why() {
+    let words = "The host removed you from this room.";
+    let why = || Event::ClosedWhy { code: "removed".into(), message: words.into() };
+    let shut = |reason: &str| Event::RoomClosed { reason: reason.into() };
+    let mut c = in_room(2, &[1, 2]);
+    c.on_text(&json!({"t": "room_closed", "reason": "kicked", "code": "removed", "message": words}).to_string(), 1.0);
+    assert_eq!(events(&c.drain()), vec![why(), shut("kicked")]);
+    assert!(c.room().is_none() && c.link(1).is_none());
+    // No code: the closing alone, as before, and a sentence without one isn't passed on.
+    for (frame, reason) in [(r#"{"t":"room_closed","reason":"host_left"}"#, "host_left"), (r#"{"t":"room_closed","reason":"kicked","message":"some new words"}"#, "kicked")] {
+        let mut c = in_room(2, &[1, 2]);
+        c.on_text(frame, 1.0);
+        assert_eq!(events(&c.drain()), vec![shut(reason)]);
+    }
+    // It went while the socket was down: the welcome says so, once, whether or not the session is still known.
+    for resumed in [true, false] {
+        let mut c = in_room(2, &[1, 2]);
+        back_to_closed(&mut c, resumed, &json!({"reason": "kicked", "code": "removed", "message": words}));
+        let evs = events(&c.drain());
+        assert_eq!(evs[..2], [why(), shut("kicked")]);
+        assert_eq!(evs.iter().filter(|e| matches!(e, Event::RoomClosed { .. })).count(), 1);
+        assert!(c.room().is_none());
+    }
+}
+
+/// A code the engine doesn't pass on is one answer: whichever it is, and whichever way it comes, all that the driver and the
+/// game get is the same, byte for byte.
+#[test]
+fn a_room_that_isnt_open_is_one_answer() {
+    let mut said = Vec::new();
+    for code in ["some_new_code", "another_new_code", "not_open", ""] {
+        said.push(json!({"t": "room_closed", "reason": "kicked", "code": code}));
+        said.push(json!({"t": "room_closed", "reason": "kicked", "code": code, "message": "some new words", "field": "new_field", "more": {"new_field": 1}}));
+        said.push(json!({"t": "room_closed", "reason": code, "mild": true, "code": code, "message": code}));
+    }
+    // Everything it puts out, and the events as a web page reads them.
+    let all = |c: &mut Core| {
+        let out = c.drain();
+        format!("{out:?} {}", crate::core::events_json(&events(&out)))
+    };
+    let want = [
+        Event::ClosedWhy { code: "not_open".into(), message: "This isn't open to you right now. You can find out more on partii.games.".into() },
+        Event::RoomClosed { reason: "kicked".into() },
+    ];
+    let mut same: [Option<String>; 3] = Default::default();
+    for m in &said {
+        let mut c = in_room(2, &[1, 2]);
+        c.on_text(&m.to_string(), 1.0);
+        assert_eq!(events(&c.drain()), want, "{m}");
+        for (way, first) in same.iter_mut().enumerate() {
+            let mut c = in_room(2, &[1, 2]);
+            // The session's id is random, and so in what it sends.
+            c.cfg.conn = "c-0123456789abcdef".into();
+            if way == 0 {
+                c.on_text(&m.to_string(), 1.0);
+            } else {
+                back_to_closed(&mut c, way == 1, m);
+            }
+            let heard = all(&mut c);
+            assert!(!heard.contains("new_") && !heard.contains("new words"), "{heard}");
+            assert_eq!(first.get_or_insert_with(|| heard.clone()), &heard, "{m}");
+        }
+    }
+    // The rest stay as they are.
+    for code in ["removed", "account_needed", "test_room", "rate_limited"] {
+        let mut c = in_room(2, &[1, 2]);
+        c.on_text(&json!({"t": "room_closed", "reason": "kicked", "code": code, "message": "x"}).to_string(), 1.0);
+        assert_eq!(events(&c.drain())[0], Event::ClosedWhy { code: code.into(), message: "x".into() });
+    }
+}
+
+#[test]
+fn the_web_engines_room_closed_has_why_on_it() {
+    let shut = || Event::RoomClosed { reason: "kicked".into() };
+    let json = |evs: &[Event]| serde_json::from_str::<Value>(&crate::core::events_json(evs)).unwrap();
+    let why = Event::ClosedWhy { code: "removed".into(), message: "The host removed you from this room.".into() };
+    assert_eq!(
+        json(&[Event::Offline, why, shut(), shut()]),
+        json!([
+            {"ev": "offline"},
+            {"ev": "room_closed", "reason": "kicked", "code": "removed", "message": "The host removed you from this room."},
+            {"ev": "room_closed", "reason": "kicked"},
+        ])
+    );
 }
 
 #[test]
@@ -2082,7 +2178,7 @@ fn net_stats_only_when_the_edge_asks_and_only_from_one_end() {
     c.cfg.no_net_stats = true;
     c.tick(0.0);
     c.on_socket_open(0.0);
-    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "relay_multi", "leave_ack"]));
+    assert_eq!(texts(&c.drain())[0]["caps"], json!(["reset", "relay_multi", "leave_ack", "closed"]));
     c.on_text(
         r#"{"t":"welcome","resumed":false,"relay":"ws","ice_servers":[],"net_stats_ms":30000}"#,
         0.0,
