@@ -215,8 +215,6 @@ pub(crate) struct Before {
     joined: Option<String>,
     /// This device was theirs.
     device: bool,
-    /// A guest made for this device goes along, whom nobody played as.
-    fresh: bool,
 }
 
 impl Before {
@@ -252,16 +250,11 @@ impl Before {
         self.sure || named || joined.is_some_and(|account| v["player"]["id"] == account)
     }
 
-    /// Is this device alone the player's from here on? `was`: it was the last one's.
+    /// After a start with a ticket: is this device alone the player's from here on? `was`: it was the
+    /// last one's.
     pub(crate) fn devices(&self, v: &Value, along: bool, was: bool) -> bool {
-        if self.fresh {
-            return v["merged"] == true;
-        }
-        if self.live {
-            let same = v["player"]["id"].as_str() == self.player.as_deref();
-            return was && (along || same) || along && self.device;
-        }
-        along && self.device
+        let same = v["player"]["id"].as_str() == self.player.as_deref();
+        was && (along || same) || along && self.device
     }
 
     /// Nobody else plays by now.
@@ -326,7 +319,6 @@ pub(crate) fn to_sign_in(
         }
     }
     lock(st).spare_guest = fresh.clone();
-    before.fresh = fresh.is_some();
     if fresh.is_some() || !guest {
         c.player_token = fresh;
     }

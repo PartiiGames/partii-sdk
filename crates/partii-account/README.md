@@ -32,13 +32,15 @@ if let Some(b) = acct.browser_code() {
 }
 ```
 
-`cancel_browser_login` is for the button that closes it. The code works for 10 minutes; then `take_login` says so.
+`cancel_browser_login` is for the button that closes it. A code works for 10 minutes; then `take_login` says so, without a connection up to a minute later.
+
+A start without a connection plays as the player who signed in last in your game, with their saves and achievements. A game that stores `player_token` itself plays as the token it starts with.
 
 A sign-in can end in the middle of a game, when the player signs out everywhere from another device. The kit notices once, sends nothing more as them, and shows nothing itself; the game says it:
 
 ```rust
 if acct.take_player_change() == Some(PlayerChange::SignInEnded) {
-    // Forget a token you stored. `acct.signed_out()` stays true until somebody signs in.
+    // Keep a token you stored until the next one comes. `acct.signed_out()` stays true until somebody signs in.
     show("You've been signed out. Sign in again to keep your progress.");
 }
 ```

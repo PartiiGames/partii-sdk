@@ -932,13 +932,28 @@ fn checked(text: &str) -> Option<&str> {
 }
 
 #[cfg(unix)]
-fn private(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+pub(crate) fn private(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     use std::os::unix::fs::OpenOptionsExt;
     o.mode(0o600)
 }
 #[cfg(not(unix))]
-fn private(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+pub(crate) fn private(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     o
+}
+
+/// Take a file's permissions from everybody but its owner. (On Windows a player's own folders are
+/// theirs already.)
+pub(crate) fn only_mine(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = path.metadata().map_or(0, |m| m.permissions().mode());
+        if mode & 0o077 != 0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// The device may lose power right here: before and after each change of a file.

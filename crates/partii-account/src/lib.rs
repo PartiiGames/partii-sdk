@@ -51,7 +51,7 @@
 //! if acct.owns("full") == Some(true) { /* unlock */ }
 //! acct.write_save("progress", r#"{"level":3}"#);
 //! if acct.take_player_change() == Some(PlayerChange::SignInEnded) {
-//!     // forget the stored token; show "You've been signed out. Sign in again."
+//!     // keep the stored token until the next one comes; show "You've been signed out. Sign in again."
 //! }
 //! acct.track("level_complete", serde_json::json!({ "mission": 3, "secs": 81.5 }));
 //! // on quit:
@@ -480,6 +480,8 @@ pub fn device_id(dir: &Path) -> String {
             .filter(|s| s.len() >= 16)
     };
     if let Some(id) = read() {
+        // (Files of older versions too.)
+        saves::only_mine(&path);
         return id;
     }
     let mut b = [0u8; 18];
@@ -492,11 +494,8 @@ pub fn device_id(dir: &Path) -> String {
         })
         .collect();
     let _ = std::fs::create_dir_all(dir);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
+    let mut o = std::fs::OpenOptions::new();
+    match saves::private(o.write(true).create_new(true)).open(&path) {
         Ok(mut f) => {
             if f.write_all(id.as_bytes())
                 .and_then(|_| f.sync_all())
@@ -770,10 +769,12 @@ fn goes_on(before: &str, store: &Store, v: &Value) -> bool {
 }
 
 /// The same for a start with `before`'s stored token, which was refused (`gone`: because there's no
-/// such player any more). It may be of anyone who played here, so Partii has to say that it's them.
+/// such player any more). It may be of anyone who played here, so Partii has to say that it's them:
+/// `merged_from` names a guest who joined this account, also when the sign-in's answer got lost.
 fn stored_goes_on(before: Option<&str>, gone: bool, store: &Store, v: &Value) -> bool {
     let Some(before) = before else { return false };
-    let named = v["replaces_guest"] == before || v["player"]["id"] == before;
+    let is = |who: &Value| who == before;
+    let named = is(&v["replaces_guest"]) || is(&v["merged_from"]) || is(&v["player"]["id"]);
     let joined = gone && has_account(v) && store.guest().as_deref() == Some(before);
     (named || joined) && goes_on(before, store, v)
 }
@@ -816,15 +817,20 @@ fn on_disk(st: &Mutex<State>, wait: Duration) -> bool {
 /// last one became. False: it isn't yet.
 fn settled(store: &Store, st: &Mutex<State>) -> bool {
     let done = on_disk(st, saves::DISK_WAIT * 3);
-    let became = lock(st).became.take().filter(|_| done);
-    if let Some((before, now)) = became {
+    let Some((before, now)) = lock(st).became.take() else {
+        // Nothing goes along.
+        return true;
+    };
+    if done {
         store.set_became(&before, &now);
     }
     done
 }
 
-/// Note for the next starts that an account plays here: `Store::apart`, and if this device alone signs
-/// in as it, that it's the device's player (`Store::account`, `Store::guest`), also offline.
+/// Note for the next starts that an account plays here: `Store::apart`, and with `devices` that an
+/// offline start plays as it (`Store::account`, `Store::guest`). That's whoever signed in last in the
+/// game, whatever became of the player before. For a start with a token or a ticket it's only the
+/// account this device alone signs in as.
 fn note_account(store: &Store, devices: bool, st: &Mutex<State>) {
     let (id, guest) = {
         let s = lock(st);
@@ -1015,12 +1021,12 @@ impl Account {
                         call(&c, "playersMe", &[], None)
                     } else {
                         let device = device_id(&cfg.data_dir);
-                        call(
-                            &c,
-                            "playersGuest",
-                            &[],
-                            Some(json!({ "device_id": device, "display_name": cfg.display_name })),
-                        )
+                        let mut ask = session::device_guest(&device, &cfg.display_name);
+                        if let (true, Some(old)) = (gone, &cfg.player_token) {
+                            // Partii says if this device's account is who that player became.
+                            ask["player_token"] = json!(old);
+                        }
+                        call(&c, "playersGuest", &[], Some(ask))
                     };
                     let (status, v, asked) = (reply.status, reply.body, reply.wait);
                     let problem = match status {
@@ -1149,12 +1155,14 @@ impl Account {
                 };
                 // Started from the partii launcher: sign in as its player (this
                 // device's guest merges into them). If the ticket is stale or
-                // used, the game just stays the guest.
+                // used, the game just stays the guest. `can_switch`: also when the
+                // game had somebody else's account, which stays as it is; what's
+                // on the device is kept for each player.
                 if let Some(ticket) = launch_ticket() {
                     if let Ok(v) = c.json(
                         "playersLogin",
                         &[],
-                        Some(json!({ "provider": "launch", "ticket": ticket, "game": cfg.game })),
+                        Some(json!({ "provider": "launch", "ticket": ticket, "game": cfg.game, "can_switch": true })),
                     ) {
                         if let Some(token) = token_of(&v) {
                             c.player_token = Some(token);
@@ -1373,11 +1381,9 @@ impl Account {
                                     let along = who_signed_in(&before, &v, &store, &shared);
                                     c.player_token = token_of(&v);
                                     lock(&shared).forgotten = None;
-                                    // Is this device the account's from here on?
-                                    devices = before.devices(&v, along, devices);
                                     let kept = stays_apart(&v).filter(|_| before.is_live());
                                     signed_in(&shared, &v, along, false, &store, cfg.merge);
-                                    note_account(&store, devices, &shared);
+                                    note_account(&store, true, &shared);
                                     after_login(&c, &cfg, &shared, &cache_path);
                                     sync_achievements(&c, &cfg.game, &shared);
                                     let mut s = lock(&shared);
@@ -1487,11 +1493,10 @@ impl Account {
                             let along = who_signed_in(&before, &v, &store, &shared);
                             c.player_token = v["player_token"].as_str().map(str::to_string);
                             lock(&shared).forgotten = None;
-                            devices = before.devices(&v, along, devices);
                             let live = before.is_live() && !lock(&shared).signed_out;
                             let kept = stays_apart(&v).filter(|_| live);
                             signed_in(&shared, &v, along, false, &store, cfg.merge);
-                            note_account(&store, devices, &shared);
+                            note_account(&store, true, &shared);
                             after_login(&c, &cfg, &shared, &cache_path);
                             sync_achievements(&c, &cfg.game, &shared);
                             let mut s = lock(&shared);
@@ -1615,9 +1620,10 @@ impl Account {
     /// Why the player changed, once, by the time `ready` is true (the newest, if there were more),
     /// and in the middle of a game when their sign-in ends (`signed_out`): so ask each frame.
     /// None at a plain start, as the guest or as the stored player, and while a banned player stays
-    /// who they are (`error` says so). After `SignInEnded` or `PlayerGone`, forget the stored
-    /// `player_token`: started with it again, the game is told again. A game's own sign-out (it
-    /// starts again without a token) is not told: the game did it.
+    /// who they are (`error` says so). A game that stores `player_token` stores each one it gets, and
+    /// deletes it only when the player signs out in the game: not after `SignInEnded` or `PlayerGone`,
+    /// nor while `player_token` is None. A game's own sign-out (it starts again without a token) is
+    /// not told: the game did it.
     pub fn take_player_change(&self) -> Option<PlayerChange> {
         lock(&self.st).player_change.take()
     }
@@ -1669,8 +1675,9 @@ impl Account {
     /// Partii app. `platform`: `"desktop"`, `"ios"`, `"android"` or `"console"`.
     ///
     /// Open the URL from `take_browser_url`, and show `browser_code` while it's there: the page asks
-    /// the player to compare it. The outcome arrives via `take_login`, 10 minutes later at most. A
-    /// guest's progress goes along, as with `login`.
+    /// the player to compare it. The outcome arrives via `take_login`: a code works for 10
+    /// minutes, and without a connection it may say so a minute later. A guest's progress goes along,
+    /// as with `login`.
     pub fn browser_login(&self, platform: &str) {
         let mut s = lock(&self.st);
         (s.login, s.stays_apart) = (None, None);
@@ -5457,6 +5464,12 @@ mod tests {
         steam_guest: Option<String>,
         /// playersGuest answers 503.
         guest_down: bool,
+        /// Guests who are accounts now, with the same id.
+        made: std::collections::HashSet<String>,
+        /// The next sign-in happens, and its answer never arrives.
+        lose: bool,
+        /// playersGuest names a guest who joined, to whoever has their token.
+        names: bool,
         /// What playersBuyStatus answers, whoever asks.
         buy: Option<Value>,
     }
@@ -5472,8 +5485,11 @@ mod tests {
     }
 
     impl World {
-        fn player(name: &str) -> Value {
-            let guest = name.ends_with(|c: char| c.is_ascii_digit());
+        fn is_guest(&self, name: &str) -> bool {
+            name.ends_with(|c: char| c.is_ascii_digit()) && !self.made.contains(name)
+        }
+        fn player(&self, name: &str) -> Value {
+            let guest = self.is_guest(name);
             let providers = if guest {
                 json!(["device"])
             } else {
@@ -5520,6 +5536,7 @@ mod tests {
                 swept: self.swept.clone(),
                 replaces: self.replaces.clone(),
                 joined: self.joined.clone(),
+                made: self.made.clone(),
                 ..World::default()
             }
         }
@@ -5572,18 +5589,32 @@ mod tests {
                     w.replaces.insert(who.clone(), old);
                 }
                 let replaces = w.replaces.get(&who).cloned();
+                let old = body["player_token"].as_str().map(&name);
+                let from = old.filter(|g| w.names && w.joined.get(g) == Some(&who));
+                let from = from.map(|g| format!("p_{g}"));
                 let t = w.token(&who);
                 return (
                     200,
-                    json!({ "ok": true, "player": World::player(&who), "player_token": t,
-                    "created": created, "replaces_guest": replaces }),
+                    json!({ "ok": true, "player": w.player(&who), "player_token": t,
+                    "created": created, "replaces_guest": replaces, "merged_from": from }),
                 );
             }
             let over = w.over.get(token).cloned();
             if call == "POST /v1/players/login" {
                 let who = body["who"].as_str().unwrap().to_string();
                 let (guest, live) = (name(token), over.is_none());
-                let guest = Some(guest).filter(|g| g.ends_with(|c: char| c.is_ascii_digit()));
+                let guest = Some(guest).filter(|g| w.is_guest(g));
+                let lose = std::mem::take(&mut w.lose);
+                if let ("new", Some(guest), true) = (who.as_str(), &guest, live) {
+                    // Nobody's address yet: the guest is an account from now on.
+                    w.made.insert(guest.clone());
+                    let t = w.token(guest);
+                    return (
+                        200,
+                        json!({ "ok": true, "player": w.player(guest), "player_token": t,
+                        "merged": false, "merged_from": null, "new": true }),
+                    );
+                }
                 let mut from = None;
                 match guest {
                     Some(guest) if live => {
@@ -5593,11 +5624,14 @@ mod tests {
                     Some(guest) if w.joined.get(&guest) == Some(&who) => from = Some(guest),
                     _ => {}
                 }
+                if lose {
+                    return no(503, "down");
+                }
                 let from = from.map(|g| format!("p_{g}"));
                 let t = w.token(&who);
                 return (
                     200,
-                    json!({ "ok": true, "player": World::player(&who), "player_token": t,
+                    json!({ "ok": true, "player": w.player(&who), "player_token": t,
                     "merged": live && from.is_some(), "merged_from": from }),
                 );
             }
@@ -5621,7 +5655,7 @@ mod tests {
                 return (
                     200,
                     json!({ "ok": true, "status": "done", "player_token": t, "merged": from.is_some(),
-                    "merged_from": from, "player": World::player(who) }),
+                    "merged_from": from, "player": w.player(who) }),
                 );
             }
             if let (true, Some(v)) = (call.contains("/buys/") || call.contains("/buy/"), &w.buy) {
@@ -5631,10 +5665,7 @@ mod tests {
                 return (401, json!({ "ok": false, "error": error }));
             }
             if call == "GET /v1/players/me" {
-                return (
-                    200,
-                    json!({ "ok": true, "player": World::player(&name(token)) }),
-                );
+                return (200, json!({ "ok": true, "player": w.player(&name(token)) }));
             }
             if call.ends_with("/unlock") {
                 let id = call.split('/').rev().nth(1).unwrap();
@@ -6600,9 +6631,10 @@ mod tests {
         }
     }
 
-    /// The game plays as somebody else than this device does: their sign-in changes nothing for it.
+    /// The game plays as somebody else than this device does: once somebody signs in there, the next
+    /// offline start is theirs.
     #[test]
-    fn a_sign_in_of_another_guest_leaves_the_devices_player() {
+    fn a_sign_in_of_another_guest_is_the_next_offline_start() {
         let w = Shared::default();
         let (edge, _) = world(&w);
         let dir = new_dir("gf-other");
@@ -6610,12 +6642,12 @@ mod tests {
         let a = play(&dir, &edge, Some(&stored("guest9")), None);
         sign_in(&a, "ada");
         a.files_of("");
-        assert_eq!(a.files.guest().as_deref(), Some("p_guest1"));
+        assert_eq!(a.files.guest().as_deref(), Some("p_ada"));
         drop(a);
         let a = launch_with(&dir, OFFLINE, None);
         a.write_save("progress", r#"{"level":2}"#);
         until("on the disk", || on_disk(&a.st, Duration::ZERO));
-        assert_eq!((a.files_of("p_ada"), a.files_of("p_guest1")), (0, 1));
+        assert_eq!((a.files_of("p_ada"), a.files_of("p_guest1")), (1, 0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6760,6 +6792,247 @@ mod tests {
             assert!(cloud_of(w, "p_ada/unlock/first").is_some());
         });
         assert!(between.get() > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Ada was signed out here, and Bob signs in: to an account he has, to a new one, or a second time
+    /// because the first answer got lost. This device is his: without a connection the next start is
+    /// his too, and what he does then is never hers.
+    #[test]
+    fn an_offline_start_after_a_sign_out_is_whoevers_signed_in_since() {
+        let mut wrong = vec![];
+        let ways = ["joins", "new", "again"];
+        for (how, next) in ways
+            .iter()
+            .flat_map(|h| ["", "online", "token", "token online"].map(|n| (*h, n)))
+        {
+            let (a, dir, edge, _, w) = ada_signed_out("gf-since", None);
+            a.write_save("progress", r#"{"level":2}"#);
+            until("noticed", || a.signed_out());
+            if how == "again" {
+                w.lock().unwrap().lose = true;
+                a.login("email", json!({ "who": "bob" }));
+                until("lost", || matches!(a.take_login(), Some(Err(_))));
+            }
+            sign_in(&a, if how == "new" { "new" } else { "bob" });
+            let bob = a.player_id().unwrap();
+            assert_eq!(a.read_save("progress"), None);
+            a.write_save("progress", r#"{"level":50}"#);
+            until("saved", || a.pending_writes() == 0);
+            drop(a);
+            let token = stored(bob.trim_start_matches("p_"));
+            let token = next.starts_with("token").then_some(token);
+            if next.ends_with("online") {
+                let a = play(&dir, &edge, token.as_deref(), None);
+                assert_eq!(a.player_id().as_ref(), Some(&bob));
+            }
+            let a = launch(&dir, OFFLINE, token.clone());
+            let sees = a.read_save("progress");
+            a.write_save("progress", r#"{"level":51}"#);
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            drop(a);
+            let a = play(&dir, &edge, token.as_deref(), None);
+            assert_eq!(a.player_id().as_ref(), Some(&bob));
+            let his = cloud_of(&w, &format!("{bob}/progress"));
+            sign_in(&a, "ada");
+            let hers = cloud_of(&w, "p_ada/progress");
+            let got = (sees, his, hers);
+            let want = (
+                Some(r#"{"level":50}"#.to_string()),
+                Some(json!({"level":51})),
+                Some(json!({"level":2})),
+            );
+            if got != want {
+                wrong.push(format!("{how} {next}: {got:?}"));
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A guest signed in to Bob's account and the answer got lost, so their token is refused. What they
+    /// saved since goes along, however the game goes on. `other`: the game had another guest's token
+    /// than this device's, and Partii has to say that it's them.
+    #[test]
+    fn a_guest_whose_sign_ins_answer_got_lost_goes_along() {
+        let ways = ["again", "page", "start", "token", "other", "older"];
+        let mut wrong = vec![];
+        for how in ways {
+            let w = Shared::default();
+            let (edge, _) = world(&w);
+            let dir = new_dir("gf-lost");
+            let other = how == "other" || how == "older";
+            let guest = if other { "guest9" } else { "guest1" };
+            let mut a = play(&dir, &edge, None, None);
+            if other {
+                drop(a);
+                a = play(&dir, &edge, Some(&stored(guest)), None);
+            }
+            {
+                let mut w = w.lock().unwrap();
+                w.lose = true;
+                w.steam = Some("bob");
+                w.names = how != "older";
+            }
+            a.login("email", json!({ "who": "bob" }));
+            until("lost", || matches!(a.take_login(), Some(Err(_))));
+            w.lock().unwrap().device = Some("bob".into());
+            a.write_save("progress", r#"{"level":2}"#);
+            until("noticed", || a.signed_out());
+            assert_eq!(a.take_player_change(), Some(PlayerChange::PlayerGone));
+            assert_eq!(a.files_of(&format!("p_{guest}")), 1);
+            match how {
+                "again" => sign_in(&a, "bob"),
+                "page" => steam_in(&a),
+                _ => {
+                    drop(a);
+                    let token = (how != "start").then(|| stored(guest));
+                    a = play(&dir, &edge, token.as_deref(), None);
+                }
+            }
+            assert_eq!(a.player_id().as_deref(), Some("p_bob"));
+            let his = cloud_of(&w, "p_bob/progress") == Some(json!({"level":2}));
+            // (An edge that doesn't name them: it waits, and is nobody else's.)
+            if his != (how != "older") || (a.files_of(&format!("p_{guest}")) == 0) != his {
+                wrong.push(how);
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Then Bob's sign-in ends in the middle of a game too, and there's no connection at the next start.
+    /// What he does is never Ada's, whether the game still has his token or not.
+    #[test]
+    fn an_offline_start_after_two_sign_outs_is_the_last_ones() {
+        let mut wrong = vec![];
+        for (how, keeps) in [("bob", true), ("new", true), ("bob", false), ("new", false)] {
+            let (a, dir, edge, _, w) = ada_signed_out("gf-two", None);
+            a.write_save("progress", r#"{"level":2}"#);
+            until("noticed", || a.signed_out());
+            sign_in(&a, how);
+            let bob = a.player_id().unwrap();
+            let name = bob.trim_start_matches("p_").to_string();
+            assert_eq!(a.take_player_change(), Some(PlayerChange::SignedIn));
+            sign_out(&w, &name);
+            a.write_save("progress", r#"{"level":50}"#);
+            until("noticed", || a.signed_out());
+            assert_eq!(a.take_player_change(), Some(PlayerChange::SignInEnded));
+            drop(a);
+            let token = keeps.then(|| stored(&name));
+            let a = launch(&dir, OFFLINE, token.clone());
+            let sees = a.read_save("progress");
+            a.write_save("progress", r#"{"level":51}"#);
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            drop(a);
+            // Nobody's sign-in is good any more: a guest, whom nothing is handed to.
+            let a = play(&dir, &edge, token.as_deref(), None);
+            assert_eq!(a.is_guest(), Some(true));
+            assert!(a.player_token().is_some());
+            assert_eq!(
+                keys_of(&w, a.player_id().unwrap().trim_start_matches("p_")).len(),
+                0
+            );
+            sign_in(&a, "ada");
+            let hers = cloud_of(&w, "p_ada/progress");
+            if sees.as_deref() != Some(r#"{"level":50}"#) || hers != Some(json!({"level":2})) {
+                wrong.push(format!("{how}, token kept: {keeps}: {sees:?} {hers:?}"));
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Offline, then online, with this token. Offline: who is it, and what do they save as whom.
+    fn next_starts(dir: &Path, edge: &str, token: &str) -> (Option<String>, Account) {
+        let a = launch(dir, OFFLINE, Some(stored(token)));
+        a.write_save("progress", r#"{"level":60}"#);
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        let whose = lock(&a.st).me().to_string();
+        drop(a);
+        (Some(whose), play(dir, edge, Some(&stored(token)), None))
+    }
+
+    /// The kept token isn't good any more, or isn't of who signed in last.
+    #[test]
+    fn a_kept_token_that_is_old_or_somebody_elses() {
+        // Whose token, whose device, is it over: who plays offline, who online.
+        for (kept, device, over, online) in [
+            // Bob's is over. The device is his, Ada's, nobody's.
+            ("bob", Some("bob"), true, "p_bob"),
+            ("bob", Some("ada"), true, "p_ada"),
+            ("bob", None, true, "p_guest1"),
+            // Ada's was kept, and Bob signed in after.
+            ("ada", Some("bob"), true, "p_bob"),
+            ("ada", Some("bob"), false, "p_ada"),
+        ] {
+            let w = Shared::default();
+            let (edge, _) = world(&w);
+            let dir = new_dir("kt-old");
+            w.lock().unwrap().device = Some("ada".into());
+            drop(play(&dir, &edge, None, None));
+            sign_in(&play(&dir, &edge, None, None), "bob");
+            {
+                let mut w = w.lock().unwrap();
+                w.device = device.map(str::to_string);
+                if over {
+                    w.end(kept, expired());
+                }
+            }
+            let (offline, a) = next_starts(&dir, &edge, kept);
+            let kept = format!("p_{kept}");
+            let what = format!("{kept} {device:?} {over}");
+            assert_eq!(offline.as_ref(), Some(&kept), "{what}");
+            assert_eq!(a.player_id().as_deref(), Some(online), "{what}");
+            // What was saved is the kept token's player's, and only theirs.
+            for who in ["p_ada", "p_bob", "p_guest1"] {
+                let got = cloud_of(&w, &format!("{who}/progress")).is_some();
+                assert_eq!(got, who == kept && who == online, "{what} {who}");
+            }
+            assert_eq!(a.files_of(&kept), (kept != online) as usize, "{what}");
+            let told = (kept != online).then_some(if online == "p_guest1" {
+                PlayerChange::PlayerGone
+            } else {
+                PlayerChange::SignedIn
+            });
+            println!("{what}: told {:?}, {told:?}", a.take_player_change());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A start with the launcher's token, for somebody else, and then one without the launcher.
+    #[test]
+    fn a_launchers_token_changes_nothing_for_the_next_start() {
+        let w = Shared::default();
+        let (edge, _) = world(&w);
+        let dir = new_dir("kt-both");
+        sign_in(&play(&dir, &edge, None, None), "bob");
+        let a = play(&dir, &edge, Some(&stored("cara")), None);
+        assert_eq!(a.player_id().as_deref(), Some("p_cara"));
+        a.write_save("progress", r#"{"level":7}"#);
+        until("saved", || a.pending_writes() == 0);
+        drop(a);
+        let (offline, a) = next_starts(&dir, &edge, "bob");
+        assert_eq!(offline.as_deref(), Some("p_bob"));
+        assert_eq!(a.player_id().as_deref(), Some("p_bob"));
+        assert_eq!(cloud_of(&w, "p_cara/progress"), Some(json!({"level":7})));
+        assert_eq!(cloud_of(&w, "p_bob/progress"), Some(json!({"level":60})));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The file with the device's id is for the player's own user.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_player_reads_the_devices_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = new_dir("dev-mode");
+        let file = dir.join("partii-device");
+        let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        let id = device_id(&dir);
+        assert_eq!(mode(), 0o600);
+        // An older version's.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!((device_id(&dir), mode()), (id, 0o600));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
