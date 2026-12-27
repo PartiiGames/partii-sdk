@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.4 (2026-12-27)
+
+**If players of your game sign in, update to this version.** After somebody signs in in your game, a start without a connection now plays as them.
+
+`partii-account` and `bevy_partii`. No game has to change its code to update; one that stores `player_token` itself, see below.
+
+- `partii-account`: a start without a connection plays as the player who signed in last in your game, with their saves and achievements. A game that stores `player_token` itself plays as the token it starts with.
+- `partii-account`: a guest's progress reaches the account they joined also when the connection dropped during the sign-in.
+- `partii-account`: a game started from the Partii launcher plays as the player who started it there, also when the game has another player's `player_token`.
+- `partii-account`: **if your game stores `player_token` itself:** store each one you get, and delete it only when the player signs out in your game. Until now the docs said to forget it after `SignInEnded` or `PlayerGone`; keep it then, and the next start is still the same player's.
+- `partii-account`: the new `browser_login` signs in on Partii's own page in the browser, so your game never handles an email code or a password. Open the URL from `take_browser_url`, show `browser_code` while it's there, and wait for `take_login`; `cancel_browser_login` stops waiting. A guest's progress goes along.
+- `partii-account`: the new `became` says which account a guest joined on this device, also at an earlier start. For games that keep something of their own under a player's id: `acct.became(&guest_id)` names the player it belongs to now, `None` when that's nobody else.
+
 ## 0.4.3 (2026-12-25)
 
 **If players of your game sign in, update to this version.** What a game saves offline right after a sign-in now goes to the account that signed in.
