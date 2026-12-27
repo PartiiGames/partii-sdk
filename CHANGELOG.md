@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.5 (not published yet)
+## 0.4.5 (2026-12-27)
 
 **If your game uses `partii-account`, update to this version.** The last save is on the disk before the game closes, also on a slow disk.
 
