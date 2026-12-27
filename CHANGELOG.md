@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.7 (not out yet)
+## 0.4.7 (2026-12-27)
 
 `partii-net` 0.3.1, `bevy_partii` 0.4.7 and `partii` 0.4.1. No game has to change anything to update.
 
