@@ -33,6 +33,8 @@ pub enum BuyStatus {
     /// The payment went through but the item couldn't be added (its Pops are in the player's wallet).
     Failed(String),
     /// No answer in time (or the sheet was signed in as another account, or this player was signed out).
+    /// A buy that waits for the player's or their parent's yes on Partii isn't over then: they can still
+    /// say it, and the item is there at the next start.
     TimedOut,
 }
 
@@ -191,7 +193,8 @@ pub fn poll_buy_following(
         let v = c.json("playersBuyStatus", &[("purchase_id", purchase_id)], None);
         Asked::Got(v.ok())
     };
-    poll_with(&mut ask, until, wait)
+    let (status, moved, _) = poll_with(&mut ask, until, wait);
+    (status, moved)
 }
 
 /// One question of `poll_with`.
@@ -202,25 +205,33 @@ pub(crate) enum Asked {
     Over,
 }
 
+/// Does the buy wait for a yes on Partii? Then Partii ends it by itself, at `ends_at`.
+fn waits(v: &serde_json::Value) -> bool {
+    v["waiting"].is_string() && v["ends_at"].is_number()
+}
+
+/// True at the end: nobody answered, and by Partii's last answer it waits for nobody's yes, so it's to
+/// be called off (`cancel_buy`).
 pub(crate) fn poll_with(
     ask: &mut dyn FnMut() -> Asked,
     until: Instant,
     wait: &dyn Fn(Duration),
-) -> (BuyStatus, Option<String>) {
-    let mut moved = None;
+) -> (BuyStatus, Option<String>, bool) {
+    let (mut moved, mut waiting) = (None, false);
     loop {
         match ask() {
             Asked::Got(Some(v)) => {
                 moved = moved_to(&v).or(moved);
+                waiting = waits(&v);
                 if let Some(s) = outcome_of(&v) {
-                    return (s, moved);
+                    return (s, moved, false);
                 }
             }
             Asked::Got(None) => {}
-            Asked::Over => return (BuyStatus::TimedOut, moved),
+            Asked::Over => return (BuyStatus::TimedOut, moved, false),
         }
         if Instant::now() >= until {
-            return (BuyStatus::TimedOut, moved);
+            return (BuyStatus::TimedOut, moved, !waiting);
         }
         wait(POLL);
     }
@@ -311,6 +322,46 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request_link(&c, "tankii", "game", "pur_x", 1), None);
+    }
+
+    #[test]
+    fn a_buy_that_waits_for_a_yes_is_not_called_off() {
+        // What Partii answers one after the other (None: nothing), and at the last one the time is over.
+        let ends = |answers: Vec<Option<serde_json::Value>>| {
+            let left = std::cell::RefCell::new(answers.into_iter());
+            let until = Instant::now() + Duration::from_millis(50);
+            let mut ask = || {
+                let v = left.borrow_mut().next().unwrap();
+                if left.borrow().len() == 0 {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                }
+                Asked::Got(v)
+            };
+            let (status, _, off) = poll_with(&mut ask, until, &|_| {});
+            (status, off)
+        };
+        let open = || Some(json!({ "ok": true, "status": "open" }));
+        let waits =
+            |who: &str| Some(json!({ "ok": true, "status": "open", "waiting": who, "ends_at": 1 }));
+        for who in ["player", "parent"] {
+            assert_eq!(ends(vec![open(), waits(who)]), (BuyStatus::TimedOut, false));
+            // The connection goes: the last answer counts.
+            assert_eq!(ends(vec![waits(who), None]), (BuyStatus::TimedOut, false));
+        }
+        // The sheet was left open, also on an edge that never says who it waits for, or it doesn't wait
+        // any more, or Partii doesn't say when it ends: called off, as ever.
+        let no_end = Some(json!({ "ok": true, "status": "open", "waiting": "player" }));
+        for left in [
+            vec![open()],
+            vec![waits("player"), open()],
+            vec![no_end],
+            vec![None],
+        ] {
+            assert_eq!(ends(left), (BuyStatus::TimedOut, true));
+        }
+        let bought = Some(json!({ "ok": true, "status": "bought", "count": 1 }));
+        let done = BuyStatus::Bought { count: 1 };
+        assert_eq!(ends(vec![waits("parent"), bought]), (done, false));
     }
 
     #[test]

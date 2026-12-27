@@ -1319,10 +1319,10 @@ impl Account {
                                         Err(_) => buy::Asked::Over,
                                     }
                                 };
-                                let (status, moved) =
+                                let (status, moved, call_off) =
                                     buy::poll_with(&mut ask_status, until, &std::thread::sleep);
                                 let c = asks;
-                                if status == BuyStatus::TimedOut && live(&c, &st).is_ok() {
+                                if call_off && live(&c, &st).is_ok() {
                                     buy::cancel_buy(&c, &purchase_id, &game, &item);
                                 }
                                 let mut c = c;
