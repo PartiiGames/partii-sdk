@@ -5157,8 +5157,9 @@ mod tests {
         let t = Instant::now();
         a.forget_player();
         quick("forget_player", t);
-        settle(2500);
-        assert!(waiting_files(&dir).is_empty());
+        until("nothing to write", || {
+            on_disk(&a.st, Duration::ZERO) && waiting_files(&dir).is_empty()
+        });
         let t = Instant::now();
         drop(a);
         quick("the end", t);
