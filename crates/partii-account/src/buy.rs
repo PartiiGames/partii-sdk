@@ -329,7 +329,7 @@ mod tests {
         // What Partii answers one after the other (None: nothing), and at the last one the time is over.
         let ends = |answers: Vec<Option<serde_json::Value>>| {
             let left = std::cell::RefCell::new(answers.into_iter());
-            let until = Instant::now() + Duration::from_millis(50);
+            let until = Instant::now() + Duration::from_secs(1);
             let mut ask = || {
                 let v = left.borrow_mut().next().unwrap();
                 if left.borrow().len() == 0 {

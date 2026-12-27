@@ -9,11 +9,14 @@
 //! (this launch, if it survived, or the next) reports it, with its raw frames
 //! (crash_addrs.rs) for symbolizing a stripped build offline.
 //!
+//! What's queued carries who played then, and goes out with that player's token only. When somebody else
+//! plays by then, it goes out with nobody's.
+//!
 //! With analytics off (`AccountConfig::analytics`, `set_analytics`), nothing
 //! is queued or sent, and what was queued is dropped.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use partii_client::Client;
@@ -60,6 +63,27 @@ pub(crate) struct Setup {
     pub enabled: bool,
 }
 
+/// Whose an entry is, in the queue and its file; taken out before it's sent.
+const WHOSE: &str = "player";
+
+/// Who plays, for the panic hook.
+static PLAYS: Mutex<Weak<Mutex<State>>> = Mutex::new(Weak::new());
+
+pub(crate) fn plays(st: &Arc<Mutex<State>>) {
+    *PLAYS.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(st);
+}
+
+/// None: nobody, or it can't be told now (the thread that panicked may hold the state itself).
+fn plays_now() -> Option<String> {
+    let st = PLAYS.try_lock().ok()?.upgrade()?;
+    let who = match st.try_lock() {
+        Ok(s) => s.whose_event(),
+        Err(TryLockError::Poisoned(s)) => s.into_inner().whose_event(),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    who
+}
+
 fn queue_file(dir: &Path, game: &str) -> PathBuf {
     dir.join(format!("partii-analytics-{}.json", crate::slot_for(game)))
 }
@@ -91,7 +115,14 @@ pub fn this_platform() -> &'static str {
 }
 
 impl Analytics {
-    pub(crate) fn start(s: Setup, st: Arc<Mutex<State>>) -> (Analytics, String) {
+    /// `now`: who that player is today (`Store::became`).
+    pub(crate) fn start(
+        s: Setup,
+        st: Arc<Mutex<State>>,
+        now: impl Fn(String) -> String + Send + 'static,
+    ) -> (Analytics, String) {
+        plays(&st);
+        let whose = lock(&st).whose_event();
         let session = new_session();
         *SESSION.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((session.clone(), s.version.clone()));
@@ -108,11 +139,16 @@ impl Analytics {
             if s.enabled {
                 q.events = v["events"].as_array().cloned().unwrap_or_default();
                 q.errors = v["errors"].as_array().cloned().unwrap_or_default();
+                for e in q.events.iter_mut().chain(&mut q.errors) {
+                    if let Some(id) = e[WHOSE].as_str() {
+                        e[WHOSE] = json!(now(id.to_string()));
+                    }
+                }
             }
             let _ = std::fs::remove_file(&file);
         }
         if s.enabled {
-            q.events.push(json!({ "name": "session_start", "at": now_ms(), "session": session, "props": { "platform": s.platform, "version": s.version, "build": s.build } }));
+            q.events.push(json!({ "name": "session_start", WHOSE: whose, "at": now_ms(), "session": session, "props": { "platform": s.platform, "version": s.version, "build": s.build } }));
         }
         let q = Arc::new((Mutex::new(q), Condvar::new()));
         let shared = q.clone();
@@ -120,7 +156,7 @@ impl Analytics {
         let file = queue_file(&s.data_dir, &s.game);
         std::thread::Builder::new()
             .name("partii-analytics".into())
-            .spawn(move || run(s, shared, st, sess))
+            .spawn(move || run(s, shared, st, sess, now))
             .expect("partii-analytics thread");
         (
             Analytics {
@@ -137,12 +173,12 @@ impl Analytics {
         f(&mut g)
     }
 
-    pub(crate) fn track(&self, session: &str, name: &str, props: Value) {
+    pub(crate) fn track(&self, whose: Option<String>, session: &str, name: &str, props: Value) {
         self.with(|q| {
             if !q.enabled {
                 return;
             }
-            q.events.push(json!({ "name": name, "at": now_ms(), "session": session, "props": if props.is_object() { props } else { json!({}) } }));
+            q.events.push(json!({ "name": name, WHOSE: whose, "at": now_ms(), "session": session, "props": if props.is_object() { props } else { json!({}) } }));
             if q.events.len() > MAX_QUEUED {
                 let over = q.events.len() - MAX_QUEUED;
                 q.events.drain(..over);
@@ -152,6 +188,7 @@ impl Analytics {
 
     pub(crate) fn report_error(
         &self,
+        whose: Option<String>,
         session: &str,
         kind: &str,
         message: &str,
@@ -162,14 +199,9 @@ impl Analytics {
             if !q.enabled {
                 return;
             }
-            q.errors.push(error_json(
-                kind,
-                message,
-                backtrace,
-                context,
-                session,
-                now_ms(),
-            ));
+            let mut e = error_json(kind, message, backtrace, context, session, now_ms());
+            e[WHOSE] = json!(whose);
+            q.errors.push(e);
             if q.errors.len() > MAX_ERRORS_QUEUED {
                 q.errors.remove(0);
             }
@@ -188,6 +220,23 @@ impl Analytics {
         });
     }
 
+    /// Nothing of this player stays, here and in the files.
+    pub(crate) fn forget(&self, player: &str) {
+        let others = |e: &Value| e[WHOSE].as_str() != Some(player);
+        self.with(|q| {
+            q.events.retain(others);
+            q.errors.retain(others);
+            // (Written again when it can't be sent.)
+            let _ = std::fs::remove_file(&self.file);
+        });
+        let panics = self.file.with_file_name(PANIC_FILE);
+        let read = std::fs::read_to_string(&panics).ok();
+        if let Some(mut list) = read.and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()) {
+            list.retain(others);
+            let _ = std::fs::write(&panics, Value::Array(list).to_string());
+        }
+    }
+
     pub(crate) fn set_owned(&self, owned: bool) {
         self.with(|q| q.owned = Some(owned));
     }
@@ -195,9 +244,9 @@ impl Analytics {
     /// Queue session_end, send everything, and wait up to `wait` for it.
     /// True when all of it was sent; what wasn't is kept on disk for the
     /// next launch.
-    pub(crate) fn end_session(&self, session: &str, wait: Duration) -> bool {
+    pub(crate) fn end_session(&self, whose: Option<String>, session: &str, wait: Duration) -> bool {
         let secs = (self.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-        self.track(session, "session_end", json!({ "secs": secs }));
+        self.track(whose, session, "session_end", json!({ "secs": secs }));
         let (m, cv) = &*self.q;
         let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
         g.flush_req += 1;
@@ -298,7 +347,13 @@ fn post(c: &Client, op: &str, game: &str, body: Value) -> Sent {
     }
 }
 
-fn run(s: Setup, q: Arc<(Mutex<Queue>, Condvar)>, st: Arc<Mutex<State>>, session: String) {
+fn run(
+    s: Setup,
+    q: Arc<(Mutex<Queue>, Condvar)>,
+    st: Arc<Mutex<State>>,
+    session: String,
+    now: impl Fn(String) -> String,
+) {
     let (m, cv) = &*q;
     let mut wait = EVERY;
     loop {
@@ -343,36 +398,45 @@ fn run(s: Setup, q: Arc<(Mutex<Queue>, Condvar)>, st: Arc<Mutex<State>>, session
                         p["at"].as_u64().unwrap_or_else(now_ms),
                     );
                     with_native(&mut e, &p);
+                    e[WHOSE] = p[WHOSE]
+                        .as_str()
+                        .map_or(Value::Null, |id| json!(now(id.into())));
                     g.errors.push(e);
                 }
             }
         }
         let mut c = s.client.clone();
-        c.player_token = lock(&st).player_token.clone();
         let mut ok = true;
         // Errors first, then events, a batch at a time.
         loop {
             let (batch, owned, is_errors) = {
+                // One batch is one player's: `theirs` of who plays now, the rest nobody's.
+                let (token, plays) = {
+                    let s = lock(&st);
+                    (s.player_token.clone(), s.token_whose())
+                };
+                let theirs = |e: &Value| {
+                    let id = e[WHOSE].as_str();
+                    id.is_some_and(|id| plays.iter().any(|p| p == id))
+                };
+                let mut take = |list: &[Value], most: usize| {
+                    let first = theirs(&list[0]);
+                    c.player_token = token.clone().filter(|_| first);
+                    let same = list.iter().take(most).take_while(|e| theirs(e) == first);
+                    let mut batch: Vec<Value> = same.cloned().collect();
+                    for e in batch.iter_mut().filter_map(Value::as_object_mut) {
+                        e.remove(WHOSE);
+                    }
+                    batch
+                };
                 let g = m.lock().unwrap_or_else(|p| p.into_inner());
                 if !g.enabled {
                     break;
                 }
                 if !g.errors.is_empty() {
-                    (
-                        g.errors
-                            .iter()
-                            .take(ERRORS_BATCH)
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                        g.owned,
-                        true,
-                    )
+                    (take(&g.errors, ERRORS_BATCH), g.owned, true)
                 } else if !g.events.is_empty() {
-                    (
-                        g.events.iter().take(BATCH).cloned().collect::<Vec<_>>(),
-                        g.owned,
-                        false,
-                    )
+                    (take(&g.events, BATCH), g.owned, false)
                 } else {
                     break;
                 }
@@ -460,6 +524,7 @@ pub(crate) fn track_of(v: Option<String>) -> Option<String> {
 pub(crate) fn install_hook(dir: PathBuf, track: Option<String>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let whose = plays_now();
         let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s.to_string()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -485,6 +550,9 @@ pub(crate) fn install_hook(dir: PathBuf, track: Option<String>) {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         let mut entry = json!({ "message": message, "location": location, "backtrace": backtrace, "thread": std::thread::current().name().unwrap_or(""), "session": session, "version": version, "at": now_ms() });
+        if let Some(id) = whose {
+            entry[WHOSE] = json!(id);
+        }
         if let Some(t) = &track {
             entry["track"] = json!(t);
         }

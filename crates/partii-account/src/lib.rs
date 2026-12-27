@@ -241,6 +241,8 @@ struct State {
     achievement_errors: Vec<AchievementError>,
     /// Whose an achievement earned now is (`QueuedAchievement::player`), signed in or not yet.
     earner: Option<String>,
+    /// Who else that player was since the start: a guest before they got an id or signed in.
+    was: Vec<String>,
     /// Achievement ids unlocked (as partii has them, plus this session's).
     achieved: std::collections::HashSet<String>,
     /// Achievements partii just confirmed as newly unlocked, for `take_unlocked`.
@@ -261,6 +263,25 @@ impl State {
     fn is_guest(&self) -> Option<bool> {
         let providers = self.providers.as_ref()?;
         Some(providers.iter().all(|p| p == "device"))
+    }
+
+    /// Whose something is that the game does now.
+    fn whose(&self) -> Option<String> {
+        self.moving.clone().or(self.earner.clone())
+    }
+
+    /// The same for events and reports: nobody's once the player is forgotten here.
+    fn whose_event(&self) -> Option<String> {
+        self.whose().filter(|_| self.forgotten.is_none())
+    }
+
+    /// Whose the token is: everybody that player was. Nobody's while the game can't know yet that
+    /// somebody else signed in.
+    fn token_whose(&self) -> Vec<String> {
+        if self.moving.is_some() {
+            return Vec::new();
+        }
+        self.was.iter().chain(&self.earner).cloned().collect()
     }
 
     fn queue_changed(&mut self) {
@@ -720,6 +741,11 @@ fn signed_in(
             s.queue_changed();
         }
         if before != id {
+            if !along {
+                s.was.clear();
+            } else if !before.is_empty() {
+                s.was.push(before.clone());
+            }
             s.saves.extend(seen);
             s.unlocks_refused = None;
             s.unlocks_next = None;
@@ -808,7 +834,7 @@ fn on_disk(st: &Mutex<State>, wait: Duration) -> bool {
     loop {
         {
             let s = lock(st);
-            if s.disk.is_none() || !(s.writing || s.unlocks_dirty || !s.dirty.is_empty()) {
+            if !(s.writing || s.unlocks_dirty || !s.dirty.is_empty()) {
                 return s.not_kept.is_empty();
             }
         }
@@ -904,6 +930,9 @@ impl Drop for Over {
 impl Drop for Account {
     fn drop(&mut self) {
         self.files_done();
+        // The game may start the next account at once, and the files are that one's then: an answer that
+        // still comes changes nothing here. (What isn't written yet still is.)
+        lock(&self.st).disk = None;
     }
 }
 
@@ -956,6 +985,7 @@ impl Account {
         if let Some(me) = doubt {
             store.hold(me, &kept);
         }
+        let ours = saves::found(&kept);
         let (wake, woken) = channel::<()>();
         {
             let mut s = lock(&st);
@@ -984,7 +1014,7 @@ impl Account {
                 .spawn(move || {
                     let me = lock(&st).me().to_string();
                     store.tidy(&me, std::time::SystemTime::now());
-                    saves::disk(store, merge, &st, woken);
+                    saves::disk(store, merge, &st, woken, ours);
                 })
                 .expect("partii-saves thread");
         }
@@ -1014,6 +1044,10 @@ impl Account {
                 enabled: cfg.analytics,
             },
             st.clone(),
+            {
+                let store = store.clone();
+                move |id| store.became(id)
+            },
         );
         let (tx, rx) = channel::<Job>();
         let merge = cfg.merge.is_some();
@@ -2031,21 +2065,25 @@ impl Account {
             (me, s.unlocks.clone())
         };
         self.files.forget(&me, &others);
+        self.analytics.forget(&me);
         let _ = std::fs::remove_file(&self.cache_file);
     }
 
     /// Record an event: a name like "level_complete" ([a-z][a-z0-9_.]*)
     /// and flat props (strings up to 200 chars, numbers, bools). Queued and
-    /// sent in batches; nothing happens with analytics off.
+    /// sent in batches; nothing happens with analytics off. An event belongs to whoever was playing
+    /// when it happened; if somebody else plays when it's sent, it goes out without a player.
     pub fn track(&self, name: &str, props: Value) {
-        self.analytics.track(&self.session, name, props);
+        let whose = lock(&self.st).whose_event();
+        self.analytics.track(whose, &self.session, name, props);
     }
     /// Report a bug: kind "panic", "error" or "warning", a message, an
     /// optional backtrace, and flat context (screen, mode, mission, …).
     /// Reports of the same bug group together on the dashboard. Sent at once.
     pub fn report_error(&self, kind: &str, message: &str, backtrace: Option<&str>, context: Value) {
+        let whose = lock(&self.st).whose_event();
         self.analytics
-            .report_error(&self.session, kind, message, backtrace, context);
+            .report_error(whose, &self.session, kind, message, backtrace, context);
     }
     /// The player's "share anonymous stats" switch. Off drops what's queued.
     pub fn set_analytics(&self, on: bool) {
@@ -2080,7 +2118,7 @@ impl Account {
             if progress.is_none() {
                 s.achieved.insert(id.to_string());
             }
-            let player = s.moving.clone().or(s.earner.clone());
+            let player = s.whose();
             s.unlocks.retain(|a| {
                 !(a.id == id && a.player == player && progress.is_some() && a.progress.is_some())
             });
@@ -2117,7 +2155,8 @@ impl Account {
     /// waiting up to `wait`. True when everything went; the rest is sent next launch.
     pub fn end_session(&self, wait: std::time::Duration) -> bool {
         self.files_done();
-        self.analytics.end_session(&self.session, wait)
+        let whose = lock(&self.st).whose_event();
+        self.analytics.end_session(whose, &self.session, wait)
     }
 }
 
@@ -7141,6 +7180,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Partii, as `unlocks` is, and what came in events and reports: `<name> <token's player>`.
+    fn told(merged: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (log, rest) = (got.clone(), unlocks(Default::default(), None, merged));
+        let (edge, _) = fake(move |call, token, body| {
+            let Some(list) = body["events"].as_array().or(body["errors"].as_array()) else {
+                return rest(call, token, body);
+            };
+            for e in list {
+                assert!(e.get("player").is_none(), "{e}");
+                let name = e["name"].as_str().or(e["message"].as_str()).unwrap();
+                let who = token_player(token).unwrap_or_else(|| "-".into());
+                log.lock().unwrap().push(format!("{name} {who}"));
+            }
+            (200, json!({ "ok": true }))
+        });
+        (edge, got)
+    }
+
+    fn tells(dir: &Path, edge: &str, token: Option<String>) -> Account {
+        Account::start(AccountConfig {
+            edge: edge.into(),
+            key: Some("pk_x".into()),
+            player_token: token,
+            game: "g".into(),
+            data_dir: dir.into(),
+            ..AccountConfig::default()
+        })
+    }
+
+    #[test]
+    fn events_and_reports_go_out_as_who_played() {
+        let _hook = HOOK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = new_dir("events-whose");
+        let secs = Duration::from_secs;
+        let a = tells(&dir, OFFLINE, Some(token_for("p_ada")));
+        a.track("ada_offline", json!({}));
+        a.report_error("error", "ada_error", None, json!({}));
+        assert!(!a.end_session(secs(5)));
+        drop(a);
+        // Somebody else plays: what's Ada's is nobody's now.
+        let (edge, got) = told(false);
+        let a = tells(&dir, &edge, Some(token_for("p_sam")));
+        until("ready", || a.ready());
+        a.track("sam_online", json!({}));
+        assert!(a.end_session(secs(5)));
+        let has = |got: &Mutex<Vec<String>>, what: &str| {
+            let got = got.lock().unwrap();
+            assert!(got.iter().any(|g| g == what), "{what}: {got:?}");
+        };
+        has(&got, "ada_offline -");
+        has(&got, "ada_error -");
+        has(&got, "sam_online p_sam");
+        // And with Ada back, it's Ada's.
+        drop(a);
+        let a = tells(&dir, OFFLINE, Some(token_for("p_ada")));
+        a.track("ada_again", json!({}));
+        assert!(!a.end_session(secs(5)));
+        drop(a);
+        let a = tells(&dir, &edge, Some(token_for("p_ada")));
+        until("ready", || a.ready());
+        assert!(a.end_session(secs(5)));
+        has(&got, "ada_again p_ada");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_guests_events_go_along_only_with_the_guest() {
+        let _hook = HOOK.lock().unwrap_or_else(|p| p.into_inner());
+        for (merged, whose) in [(true, "p_ada"), (false, "-")] {
+            let dir = new_dir("events-along");
+            let a = tells(&dir, OFFLINE, None);
+            a.track("guest_offline", json!({}));
+            assert!(!a.end_session(Duration::from_secs(5)));
+            drop(a);
+            let (edge, got) = told(merged);
+            let a = tells(&dir, &edge, None);
+            until("ready", || a.ready());
+            a.track("guest_online", json!({}));
+            a.login("email", json!({}));
+            until("ada", || a.player_id().as_deref() == Some("p_ada"));
+            until("known", || lock(&a.st).moving.is_none());
+            a.track("ada_online", json!({}));
+            assert!(a.end_session(Duration::from_secs(5)));
+            let got = got.lock().unwrap().clone();
+            for what in ["guest_offline", "guest_online"] {
+                assert!(got.contains(&format!("{what} {whose}")), "{got:?}");
+            }
+            assert!(got.contains(&"ada_online p_ada".into()), "{got:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_crash_is_its_players_and_forgotten_with_them() {
+        let _hook = HOOK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = new_dir("crash-whose");
+        let token = || Some(token_for("p_ada"));
+        let crash = |a: &Account, held: bool| {
+            analytics::install_hook(dir.clone(), None);
+            // (Other tests start accounts meanwhile.)
+            analytics::plays(&a.st);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = held.then(|| lock(&a.st));
+                panic!("whose crash")
+            }));
+            let _ = std::panic::take_hook();
+        };
+        let read = || std::fs::read_to_string(dir.join("partii-panic.json")).unwrap_or_default();
+        let a = tells(&dir, OFFLINE, token());
+        crash(&a, false);
+        assert!(read().contains("p_ada"), "{}", read());
+        a.forget_player();
+        assert!(!read().contains("p_ada"), "{}", read());
+        a.end_session(Duration::from_secs(5));
+        let kept = std::fs::read_to_string(dir.join("partii-analytics-g.json")).unwrap();
+        assert!(!kept.contains("p_ada"), "{kept}");
+        drop(a);
+        // One that has the state in its hands is still written down.
+        let a = tells(&dir, OFFLINE, token());
+        crash(&a, true);
+        let list: Vec<Value> = serde_json::from_str(&read()).unwrap();
+        assert!(list.iter().any(|p| p.get("player").is_none()), "{list:?}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Signed out in the game and started again at once: an answer the last account still gets doesn't
+    /// put its old save over what the next one keeps.
+    #[test]
+    fn an_account_let_go_writes_nothing_later() {
+        let dir = new_dir("let-go");
+        // (Partii's answers take a while.)
+        let edge = || {
+            let (edge, _) = fake(|_, _, _| {
+                settle(700);
+                no(503, "unavailable")
+            });
+            edge
+        };
+        let a = launch(&dir, &edge(), Some(token_for("p_ada")));
+        a.write_save("progress", r#"{"level":1}"#);
+        drop(a);
+        let b = launch(&dir, OFFLINE, Some(token_for("p_ada")));
+        assert_eq!(b.read_save("progress").as_deref(), Some(r#"{"level":1}"#));
+        for path in waiting_files(&dir) {
+            std::fs::remove_file(path).unwrap();
+        }
+        settle(2000);
+        assert!(waiting_files(&dir).is_empty(), "written after the end");
+        drop(b);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The sign-in is faster than the first look at the folder: a file from the last start is still this
+    /// game's own, and goes once Partii has the save.
+    #[test]
+    fn a_save_sent_before_the_disk_is_ready_leaves_no_file() {
+        let dir = new_dir("early-sent");
+        let w = Shared::default();
+        let (edge, _) = world(&w);
+        drop(play(&dir, &edge, None, None));
+        let a = launch_with(&dir, OFFLINE, None);
+        a.write_save("progress", r#"{"level":1}"#);
+        drop(a);
+        let waits = || !files_of(&dir).load().0.is_empty();
+        assert!(waits());
+        let one = files_of(&dir)
+            .locked(Duration::from_secs(2))
+            .expect("the lock");
+        let a = play(&dir, &edge, None, None);
+        until("sent", || a.pending_writes() == 0);
+        drop(one);
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        assert!(!waits(), "it would be sent again");
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another process of the game has the folder for longer than one waits, and writes its own.
+    #[test]
+    fn two_that_queue_achievements_on_a_slow_disk_keep_both() {
+        let dir = new_dir("queue-two");
+        let a = launch(&dir, OFFLINE, None);
+        until("nothing to write", || on_disk(&a.st, Duration::ZERO));
+        let file = dir.join("partii-achievements-g.json");
+        let one = files_of(&dir)
+            .locked(Duration::from_secs(2))
+            .expect("the lock");
+        a.unlock_achievement("ours");
+        // (Twice as long as one waits: the first look at the folder waits too.)
+        settle(6000);
+        assert!(!file.exists(), "written while another has the folder");
+        let theirs = json!([{ "id": "theirs", "progress": null, "at": 1, "player": "p_sam" }]);
+        std::fs::write(&file, theirs.to_string()).unwrap();
+        drop(one);
+        until("both", || {
+            let ids: Vec<String> = read_queue(&file).into_iter().map(|a| a.id).collect();
+            ids == ["theirs", "ours"]
+        });
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `end_session` and letting go of the account wait 2 seconds in all, and again after the disk was
     /// done.
     #[test]
@@ -7357,6 +7600,31 @@ mod tests {
             ada_is_back(&dir, &edge, &w, 2, &[7, 52], "both");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// The game is closed before anything was tried: what Bob saved has only the words of Ada's refused
+    /// save, and that isn't Partii's word that it's hers.
+    #[test]
+    fn a_save_over_a_refused_one_isnt_certain_for_its_words() {
+        let (dir, edge, w) = wrong_files("rp-words", false);
+        plays_offline(&dir, 52);
+        settle(300);
+        let mut waits = files_of(&dir).load().0;
+        let k = waits.iter_mut().find(|k| !k.conflict).unwrap();
+        assert_eq!(k.data, r#"{"level":52}"#);
+        k.why = "Not saved yet: you're signed out. Sign in again and it will be saved.".into();
+        (k.again, k.sure) = (false, false);
+        let path = files_of(&dir).path(&(k.player.clone(), k.slot.clone(), saves::Kind::Wait));
+        std::fs::write(
+            path,
+            saves::with_sum(&serde_json::to_string(&json!(k)).unwrap()),
+        )
+        .unwrap();
+        let again = files_of(&dir).load().0;
+        assert!(again.iter().any(|k| !k.conflict && !k.sure), "certain");
+        drop(play(&dir, &edge, None, None));
+        ada_is_back(&dir, &edge, &w, 2, &[52], "words");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// This version knew who plays, and then an older one started here, with which Bob signed in while

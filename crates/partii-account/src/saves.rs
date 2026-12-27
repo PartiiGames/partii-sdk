@@ -1070,6 +1070,11 @@ impl Store {
     /// folder can't be locked at all, it goes on without: better than no saves, and every file is
     /// whole anyway.
     pub(crate) fn locked(&self, wait: Duration) -> Option<std::fs::File> {
+        self.lock_it(wait).unwrap_or(None)
+    }
+
+    /// Err: another process still has it after `wait`. Ok(None): the folder can't be locked at all.
+    fn lock_it(&self, wait: Duration) -> std::io::Result<Option<std::fs::File>> {
         let cant = |e: std::io::Error| {
             log_once(&format!(
                 "partii: the folder for saves can't be locked: {e}"
@@ -1077,20 +1082,22 @@ impl Store {
         };
         let mut o = std::fs::OpenOptions::new();
         let f = private(o.write(true).create(true).truncate(false)).open(self.dir.join("lock"));
-        let f = f.map_err(cant).ok()?;
+        let Ok(f) = f.map_err(cant) else {
+            return Ok(None);
+        };
         let until = Instant::now() + wait;
         loop {
             match fs4::FileExt::try_lock(&f) {
-                Ok(()) => return Some(f),
+                Ok(()) => return Ok(Some(f)),
                 Err(fs4::TryLockError::Error(e)) => {
                     cant(e);
-                    return None;
+                    return Ok(None);
                 }
                 Err(fs4::TryLockError::WouldBlock) => {}
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return None;
+                return Err(std::io::ErrorKind::WouldBlock.into());
             }
             std::thread::sleep(left.min(Duration::from_millis(5)));
         }
@@ -1159,8 +1166,10 @@ impl Store {
                     (k.why, k.again) = (TRYING_AGAIN.into(), true);
                 }
                 if kind == Kind::Wait {
-                    // (Partii refused it as theirs: they were signed in.)
-                    let as_them = !k.again && k.why == waiting_words(401, "");
+                    // (Partii refused it as theirs: they were signed in. One that took another's place
+                    // has the words from that one, so they say nothing about it.)
+                    let first = k.knows.is_empty() && k.unseen.is_none();
+                    let as_them = first && !k.again && k.why == waiting_words(401, "");
                     k.sure |= as_them || !self.may_be_anothers(&k.player);
                     // The last run may have sent it, or still be sending it.
                     let print = serde_json::from_str(&k.data).map_or(0, |v| print_of(&v));
@@ -1479,8 +1488,13 @@ impl Store {
     }
 
     /// Bring the achievements' file up to date. What another process of this game put there stays.
-    fn put_queue(&self, st: &Mutex<State>) -> std::io::Result<()> {
-        let _one = self.locked(DISK_WAIT);
+    /// `last`: the game ends, there's no later. Otherwise, while another process has the folder, it
+    /// waits for the next try: both write everyone's, and one would take the other's out.
+    fn put_queue(&self, st: &Mutex<State>, last: bool) -> std::io::Result<()> {
+        let _one = match self.lock_it(DISK_WAIT) {
+            Err(e) if !last => return Err(e),
+            one => one.unwrap_or(None),
+        };
         let there = crate::read_queue(&self.queue);
         let q = {
             let mut s = lock(st);
@@ -1730,12 +1744,10 @@ pub(crate) fn with_sum(body: &str) -> String {
     format!("{:016x}\n{body}", hash_of(body.as_bytes()))
 }
 
-/// The thread that keeps the files as the state is. Ends, with everything written, once nobody can
-/// change the state any more (`State::disk` is gone).
-pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: Receiver<()>) {
-    let mut ours: HashMap<Key, u64> = lock(st)
-        .kept
-        .iter()
+/// Which files are this process's own: what it found there when it started. Taken before anything
+/// changes, or `put` takes one of these for another process's.
+pub(crate) fn found(kept: &[KeptSave]) -> HashMap<Key, u64> {
+    kept.iter()
         .map(|k| {
             let kind = if k.conflict {
                 Kind::Conflict
@@ -1744,7 +1756,18 @@ pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: 
             };
             ((k.player.clone(), k.slot.clone(), kind), k.id)
         })
-        .collect();
+        .collect()
+}
+
+/// The thread that keeps the files as the state is. Ends, with everything written, once nobody can
+/// change the state any more (`State::disk` is gone).
+pub(crate) fn disk(
+    store: Store,
+    merge: Option<Merge>,
+    st: &Mutex<State>,
+    wake: Receiver<()>,
+    mut ours: HashMap<Key, u64>,
+) {
     let mut failed: Vec<Key> = Vec::new();
     let mut unlocks = false;
     let mut tries = 0;
@@ -1814,7 +1837,7 @@ pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: 
             unlocks = true;
         }
         if unlocks {
-            match store.put_queue(st) {
+            match store.put_queue(st, over) {
                 Ok(()) => unlocks = false,
                 Err(e) => {
                     lock(st).unlocks_dirty = true;

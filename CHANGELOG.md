@@ -1,12 +1,15 @@
 # Changelog
 
-## 0.4.6 (not published yet)
+## 0.4.6 (2026-12-27)
 
-`partii-account`. No game has to change anything to update.
+**If your game uses `partii-account`, update to this version.** It has everything 0.4.4 and 0.4.5 have.
+
+`partii-account` and `bevy_partii`. No game has to change anything to update.
 
 - `partii-account`: **saves with the wrong player's name.** With 0.4.3 and older, a start without a connection could play as the last account after somebody else had signed in. A save that waits from then, on a device where several accounts played, is sent only when Partii says that this device is its player's. Else nobody can tell whose it is: it's never sent by itself, and `take_save_conflict` offers it to the player it's named after. What that player had saved before still goes up, unless the older version had already written over it.
 - `partii-account`: how to word that offer: openly, for example "There's a save from this device. Is it yours?", because it may be somebody else's. A game that never calls `take_save_conflict` shows such a save to nobody; it stays on the device.
 - `partii-account`: **a buy that waits for a yes on Partii isn't called off after 15 minutes.** `take_buy` still says `TimedOut` then, but the player or their parent can go on and say yes, and the item is there at the next start. A buy whose page was just left open is called off as before.
+- `partii-account`: an achievement isn't lost when the game runs twice at once on a slow disk, and a game that lets go of its `Account` and starts the next one at once keeps the next one's saves as they are. A save that Partii has already isn't sent once more at the next start.
 
 ## 0.4.5 (2026-12-27)
 
