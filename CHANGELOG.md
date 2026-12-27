@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.6 (not published yet)
+
+`partii-account`. No game has to change anything to update.
+
+- `partii-account`: **saves with the wrong player's name.** With 0.4.3 and older, a start without a connection could play as the last account after somebody else had signed in. A save that waits from then, on a device where several accounts played, is sent only when Partii says that this device is its player's. Else nobody can tell whose it is: it's never sent by itself, and `take_save_conflict` offers it to the player it's named after. What that player had saved before still goes up, unless the older version had already written over it.
+- `partii-account`: how to word that offer: openly, for example "There's a save from this device. Is it yours?", because it may be somebody else's. A game that never calls `take_save_conflict` shows such a save to nobody; it stays on the device.
+
 ## 0.4.5 (2026-12-27)
 
 **If your game uses `partii-account`, update to this version.** The last save is on the disk before the game closes, also on a slow disk.

@@ -62,6 +62,10 @@ pub(crate) struct KeptSave {
     /// before it's sent.
     #[serde(default)]
     pub unseen: Option<Box<KeptSave>>,
+    /// It was certain who played when it was written. Until 0.4.4 nobody wrote that down, and it
+    /// wasn't always (`Store::may_be_anothers`). Without it, it's never sent (`mend`).
+    #[serde(default)]
+    pub sure: bool,
     /// `take_save_conflict` gave it in this run. It stays until the game wrote it back, or said it's
     /// done with it.
     #[serde(skip)]
@@ -211,15 +215,16 @@ impl State {
         let me = self.me();
         self.kept
             .iter()
-            .filter(move |k| !k.conflict && k.player == me)
+            .filter(move |k| !k.conflict && k.player == me && (k.sure || self.undecided))
     }
 
     /// This player's write of the slot that Partii doesn't have yet.
     pub(crate) fn unsent(&mut self, slot: &str) -> Option<&mut KeptSave> {
         let me = self.me().to_string();
+        let all = self.undecided;
         self.kept
             .iter_mut()
-            .find(|k| !k.conflict && k.slot == slot && k.player == me)
+            .find(|k| !k.conflict && k.slot == slot && k.player == me && (k.sure || all))
     }
 
     /// This file is to be written, or removed when there's nothing for it.
@@ -322,6 +327,7 @@ impl State {
             knows: Vec::new(),
             taken: false,
             unseen: None,
+            sure: !self.doubt,
             fresh: true,
             waited: self.offline,
             tries: 0,
@@ -330,6 +336,13 @@ impl State {
             both: None,
         };
         let at = |k: &KeptSave| !k.conflict && k.player == me && k.slot == slot;
+        if let (Some(i), false) = (self.kept.iter().position(at), self.undecided) {
+            if !self.kept[i].sure {
+                // It couldn't be put aside (`mend`): the game never saw it.
+                let old = self.kept.remove(i);
+                self.lost(old);
+            }
+        }
         if let Some(i) = self.kept.iter().position(at) {
             if !self.kept[i].fresh && !merge && !last_wins {
                 // An older one waits that the game never saw: it stays, as the platform's would.
@@ -341,6 +354,7 @@ impl State {
                 return;
             }
             let old = self.kept.remove(i);
+            new.sure &= old.sure;
             // It takes over the older one's wait.
             new.waited |= old.waited;
             (new.again, new.tries, new.next) = (old.again, old.tries, old.next);
@@ -919,6 +933,15 @@ const SECOND_LOOK: Duration = Duration::from_secs(7 * 86_400);
 /// No file here is older than the version that first wrote them (2026-12-25), whatever a clock says.
 const RELEASED: Duration = Duration::from_secs(1_798_156_800);
 
+/// The ending of a copy `Store::hold` made, and how those of `Store::put_later` begin.
+const HELD: &str = "held";
+/// Who `guest` named when this version wrote it (`Store::trust`).
+const NAMED: &str = "named";
+/// The time that file gets (the year 2000). An older version sets each file it doesn't know to today
+/// when it starts (`tidy`): without this time, one of them played here since.
+const NAMED_AT: Duration = Duration::from_secs(946_684_800);
+const LATER: &str = "later";
+
 /// `partii-saves-<game>/`: `<player>-<player and slot>-<slot>.<kind>`, the first two as hashes.
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -1100,6 +1123,7 @@ impl Store {
 
     /// Everything that waits, whoever's. A damaged file is put aside, and named.
     pub(crate) fn load(&self) -> (Vec<KeptSave>, Vec<(u64, String)>) {
+        self.bring_later();
         let (mut kept, mut damaged) = (Vec::new(), Vec::new());
         for kind in [Kind::Wait, Kind::Conflict] {
             for (path, player, slot) in self.files(kind.ext()) {
@@ -1135,6 +1159,9 @@ impl Store {
                     (k.why, k.again) = (TRYING_AGAIN.into(), true);
                 }
                 if kind == Kind::Wait {
+                    // (Partii refused it as theirs: they were signed in.)
+                    let as_them = !k.again && k.why == waiting_words(401, "");
+                    k.sure |= as_them || !self.may_be_anothers(&k.player);
                     // The last run may have sent it, or still be sending it.
                     let print = serde_json::from_str(&k.data).map_or(0, |v| print_of(&v));
                     if !k.sent.contains(&print) {
@@ -1216,6 +1243,163 @@ impl Store {
             all.retain(|l| l.split(' ').next() != Some(before));
             all.push(line);
             self.set_names("became", &all);
+        }
+    }
+
+    /// This version named the device's player (`guest`): it's right.
+    pub(crate) fn trust(&self, id: &str) {
+        if !self.trusted(id) {
+            self.set_names(NAMED, &[id]);
+            let f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.dir.join(NAMED));
+            let _ = f.and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH + NAMED_AT));
+        }
+    }
+
+    fn trusted(&self, id: &str) -> bool {
+        let at = self.dir.join(NAMED).metadata().and_then(|m| m.modified());
+        let ours = at.is_ok_and(|at| at < SystemTime::UNIX_EPOCH + RELEASED);
+        ours && self.names(NAMED) == [id]
+    }
+
+    /// Until 0.4.3 the files could go on naming the last account after somebody else signed in, and an
+    /// offline start played as the wrong one. May they be wrong about this player?
+    pub(crate) fn doubt(&self, player: &str) -> bool {
+        !self.guest().is_some_and(|id| self.trusted(&id)) && self.may_be_anothers(player)
+    }
+
+    /// Did an account play here that isn't this player? (A list that can't be read may have had one.)
+    fn may_be_anothers(&self, player: &str) -> bool {
+        if player.is_empty() || player == crate::DEVICE {
+            return false;
+        }
+        let other = |id: &str| !id.is_empty() && self.became(id.to_string()) != player;
+        match Store::read(&self.dir.join("apart")) {
+            Ok(text) => checked(&text).is_none_or(|all| all.lines().any(other)),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    fn kept_in(path: &Path) -> Option<KeptSave> {
+        let text = Store::read(path).ok()?;
+        serde_json::from_str(checked(&text)?).ok()
+    }
+
+    /// In doubt, what's surely this player's is copied: what's played now may be somebody else's, and
+    /// takes its place.
+    pub(crate) fn hold(&self, player: &str, kept: &[KeptSave]) {
+        let theirs = kept.iter().filter(|k| k.player == player);
+        for k in theirs.filter(|k| !k.conflict && k.sure) {
+            let path = self.path(&(k.player.clone(), k.slot.clone(), Kind::Wait));
+            let copy = path.with_extension(HELD);
+            if !copy.exists() {
+                if let Ok(body) = serde_json::to_string(k) {
+                    let _ = replace(&copy, &with_sum(&body));
+                }
+            }
+        }
+    }
+
+    /// Beside the one that's put aside already: it's its turn once that one is answered.
+    fn put_later(&self, k: &KeptSave) -> std::io::Result<()> {
+        let path = self.path(&(k.player.clone(), k.slot.clone(), Kind::Conflict));
+        let names = (1..).map(|n| path.with_extension(format!("{LATER}{n:04}")));
+        for path in names {
+            match Store::kept_in(&path) {
+                Some(there) if there.id == k.id => return Ok(()),
+                None if !path.exists() => {
+                    return replace(&path, &with_sum(&serde_json::to_string(k)?))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn bring_later(&self) {
+        let all = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let late = |p: &PathBuf| {
+            let end = p.extension().unwrap_or_default().to_string_lossy();
+            end.starts_with(LATER)
+        };
+        let mut all = Vec::from_iter(all.map(|e| e.path()).filter(late));
+        all.sort();
+        for path in all {
+            let to = path.with_extension(Kind::Conflict.ext());
+            if !to.exists() {
+                let _ = std::fs::rename(&path, to);
+            }
+        }
+    }
+
+    /// Partii said who plays. `theirs`: them, and who they were. A save of theirs that waits is sent. Of
+    /// anybody else's nobody can tell who made it, unless it's `sure`: it's never sent but put aside
+    /// for `take_save_conflict`, and what was surely the player's is back in its place (`hold`).
+    /// Whatever can't be done now stays as it is, unsent, for the next start.
+    pub(crate) fn mend(&self, st: &Mutex<State>, theirs: &[&str]) {
+        {
+            let mut s = lock(st);
+            if theirs.contains(&s.me()) {
+                (s.doubt, s.undecided) = (false, false);
+            }
+            let unsure = |k: &KeptSave| !k.conflict && !k.sure;
+            let (unsure, rest) = std::mem::take(&mut s.kept).into_iter().partition(unsure);
+            s.kept = rest;
+            for mut k in Vec::<KeptSave>::from_iter(unsure) {
+                let (player, slot) = (k.player.clone(), k.slot.clone());
+                if theirs.contains(&player.as_str()) {
+                    k.sure = true;
+                    s.kept.push(k);
+                    s.mark(&player, &slot, Kind::Wait);
+                    continue;
+                }
+                let mut all = vec![k];
+                while let Some(old) = all.last_mut().and_then(|k| k.unseen.take()) {
+                    all.push(*old);
+                }
+                let there = |k: &KeptSave| k.conflict && k.player == player && k.slot == slot;
+                for k in all {
+                    if !s.kept.iter().any(there) {
+                        s.lost(k);
+                    } else if self.put_later(&k).is_err() {
+                        s.kept.push(k);
+                    }
+                }
+                s.mark(&player, &slot, Kind::Wait);
+            }
+        }
+        let held = self.files(HELD);
+        if held.is_empty() || !crate::on_disk(st, DISK_WAIT * 3) {
+            return;
+        }
+        let mut back = Vec::new();
+        for (path, ..) in held {
+            let Some(mut k) = Store::kept_in(&path) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let mut s = lock(st);
+            let there = |x: &&KeptSave| !x.conflict && x.player == k.player && x.slot == k.slot;
+            let there = s.kept.iter().find(there).map(|x| x.id);
+            if !theirs.contains(&k.player.as_str()) && there != Some(k.id) {
+                if there.is_some() {
+                    if self.put_later(&k).is_err() {
+                        continue;
+                    }
+                } else {
+                    (k.waited, k.sure) = (true, true);
+                    let (player, slot) = (k.player.clone(), k.slot.clone());
+                    s.kept.push(k);
+                    s.mark(&player, &slot, Kind::Wait);
+                }
+            }
+            back.push(path);
+        }
+        if crate::on_disk(st, DISK_WAIT * 3) {
+            for path in back {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -1342,7 +1526,7 @@ impl Store {
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
             let end = name.rsplit('.').next().unwrap_or("");
-            if ["lock", "guest", "account", "apart", "became"].contains(&name.as_str()) {
+            if ["lock", "guest", "account", "apart", "became", NAMED].contains(&name.as_str()) {
                 continue;
             }
             if end == "due" {
@@ -1390,6 +1574,7 @@ impl Store {
         let _ = self.write_queue(others);
         if self.guest().as_deref() == Some(player) {
             remove(&self.dir.join("guest"));
+            remove(&self.dir.join(NAMED));
         }
         if self.account().as_deref() == Some(player) {
             remove(&self.dir.join("account"));
@@ -1452,6 +1637,13 @@ impl Store {
         let _one = self.locked(DISK_WAIT);
         if lock(st).forgotten.is_some() {
             return Ok(());
+        }
+        if let (true, Some(now)) = (conflict, find(&lock(st))) {
+            // One that may be somebody else's waits for its answer too.
+            let there = Store::kept_in(&path);
+            if let Some(there) = there.filter(|k| !k.sure && k.id != now.id) {
+                self.put_later(&there)?;
+            }
         }
         // Another process of this game may have put its own there since.
         let there = Store::read(&path).ok();

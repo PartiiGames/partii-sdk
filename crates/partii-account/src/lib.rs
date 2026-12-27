@@ -208,6 +208,10 @@ struct State {
     last_wins: HashSet<String>,
     /// The first sign-in didn't work yet: what's written waits.
     offline: bool,
+    /// Partii hasn't said yet who plays.
+    undecided: bool,
+    /// And the files may name the wrong one (`Store::doubt`).
+    doubt: bool,
     /// Someone else signed in, and the game can't know yet: what it writes is still this player's.
     moving: Option<String>,
     /// Files to bring up to date, and the thread that does it.
@@ -846,6 +850,7 @@ fn note_account(store: &Store, devices: bool, st: &Mutex<State>) {
             if done && store.guest().as_deref() != Some(&id) {
                 store.set_guest(&id);
             }
+            store.trust(&id);
         }
     }
 }
@@ -946,9 +951,15 @@ impl Account {
                     .map_or_else(|| DEVICE.into(), |id| store.became(id)),
             ),
         };
+        let who = me.as_deref().filter(|_| cfg.player_token.is_none());
+        let doubt = who.filter(|me| store.doubt(me));
+        if let Some(me) = doubt {
+            store.hold(me, &kept);
+        }
         let (wake, woken) = channel::<()>();
         {
             let mut s = lock(&st);
+            (s.undecided, s.doubt) = (true, doubt.is_some());
             s.kept = kept;
             s.damaged = damaged;
             s.last_wins = cfg.last_write_wins.iter().cloned().collect();
@@ -1056,6 +1067,12 @@ impl Account {
                                     None => stored || goes_on(&before, &store, &v),
                                     Some(_) => stored_goes_on(last.as_deref(), gone, &store, &v),
                                 };
+                                // Before the files name anybody else.
+                                let mut theirs = Vec::from_iter(id);
+                                if id.is_some() && along {
+                                    theirs.push(&before);
+                                }
+                                store.mend(&shared, &theirs);
                                 if let Some(id) = id {
                                     devices = true;
                                     let account = store.account();
@@ -1084,6 +1101,10 @@ impl Account {
                                     store.set_apart(&theirs, &fine);
                                 }
                                 signed_in(&shared, &v, false, !along, &store, cfg.merge);
+                                {
+                                    let mut s = lock(&shared);
+                                    (s.doubt, s.undecided) = (false, false);
+                                }
                                 if let Some(id) = id {
                                     let done = settled(&store, &shared);
                                     store.set_account(has_account(&v).then_some(id));
@@ -1091,6 +1112,7 @@ impl Account {
                                     if done && store.guest().as_deref() != Some(id) {
                                         store.set_guest(id);
                                     }
+                                    store.trust(id);
                                 }
                                 break;
                             }
@@ -1950,6 +1972,10 @@ impl Account {
     /// device, the newest per slot, whatever else the game saves there meanwhile, until the player
     /// chose: write yours back as it is, or say that you're done with it (`save_conflict_done`).
     /// Closed before that, the game gets it again the next time.
+    ///
+    /// Ask openly, for example "There's a save from this device. Is it yours?": where several people
+    /// play, it may be somebody else's. A game that never calls this shows it to nobody, and it stays
+    /// on the device.
     ///
     /// ```no_run
     /// # let acct = partii_account::Account::start(Default::default());
@@ -7157,5 +7183,280 @@ mod tests {
                 false => drop(std::fs::copy(e.path(), to)),
             }
         }
+    }
+
+    /// The files as 0.4.3 writes them: nothing in them says that it was certain who played.
+    fn as_043(folder: &Path) {
+        let _ = std::fs::remove_file(folder.join("named"));
+        for e in std::fs::read_dir(folder).unwrap().flatten() {
+            let (path, end) = (
+                e.path(),
+                e.path().extension().unwrap_or_default().to_owned(),
+            );
+            if end == "held" {
+                std::fs::remove_file(&path).unwrap();
+            } else if end == "wait" || end == "conflict" {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let mut k: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+                k.as_object_mut().unwrap().remove("sure");
+                std::fs::write(&path, saves::with_sum(&k.to_string())).unwrap();
+            }
+        }
+    }
+
+    /// Ada left level 2 here when she was signed out, and Bob signed in: `now` is on Partii as his. The
+    /// files still name her, as 0.4.3 left them. `first`: he had played here before she did.
+    fn wrong_files(name: &str, first: bool) -> (PathBuf, String, Shared) {
+        let w = Shared::default();
+        let (edge, _) = world(&w);
+        let dir = new_dir(name);
+        let folder = dir.join("partii-saves-g");
+        let a = play(&dir, &edge, None, None);
+        if first {
+            sign_in(&a, "bob");
+            settle(20);
+        }
+        sign_in(&a, "ada");
+        a.write_save("progress", r#"{"level":1}"#);
+        until("saved", || a.pending_writes() == 0);
+        sign_out(&w, "ada");
+        a.write_save("progress", r#"{"level":2}"#);
+        until("noticed", || a.signed_out());
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        let read = |f: &str| {
+            let at = folder.join(f).metadata().unwrap().modified().unwrap();
+            (folder.join(f), std::fs::read(folder.join(f)).unwrap(), at)
+        };
+        let hers = ["guest", "account"].map(read);
+        settle(20);
+        sign_in(&a, "bob");
+        a.write_save("progress", r#"{"level":50}"#);
+        until("saved", || a.pending_writes() == 0);
+        drop(a);
+        for (path, text, at) in &hers {
+            std::fs::write(path, text).unwrap();
+            let f = std::fs::OpenOptions::new().append(true).open(path);
+            f.unwrap().set_modified(*at).unwrap();
+        }
+        as_043(&folder);
+        settle(20);
+        (dir, edge, w)
+    }
+
+    /// Bob plays without a connection, under her name.
+    fn plays_offline(dir: &Path, level: u32) {
+        let a = launch_with(dir, OFFLINE, None);
+        assert!(a.read_save("progress").is_some());
+        a.write_save("progress", &json!({ "level": level }).to_string());
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
+    }
+
+    /// Everything that's put aside for who plays, answered one start after the other.
+    fn aside(dir: &Path, edge: &str) -> Vec<String> {
+        let mut all = vec![];
+        loop {
+            let a = play(dir, edge, None, None);
+            let Some(k) = a.take_save_conflict() else {
+                return all;
+            };
+            all.push(k.contents);
+            assert!(all.len() < 5, "the same again: {all:?}");
+            a.save_conflict_done(&k.slot);
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        }
+    }
+
+    /// Ada signs in again: what she had goes up, and the levels in `offered` she's asked about.
+    fn ada_is_back(dir: &Path, edge: &str, w: &Shared, level: u32, offered: &[u32], what: &str) {
+        let a = play(dir, edge, None, None);
+        assert_eq!(keys_of(w, "guest"), Vec::<String>::new(), "{what}");
+        sign_in(&a, "ada");
+        w.lock().unwrap().device = Some("ada".into());
+        until("sent", || a.pending_writes() == 0);
+        assert_eq!(
+            cloud_of(w, "p_ada/progress"),
+            Some(json!({ "level": level })),
+            "{what}"
+        );
+        drop(a);
+        let want = Vec::from_iter(offered.iter().map(|l| json!({ "level": l }).to_string()));
+        assert_eq!(aside(dir, edge), want, "{what}");
+        assert_eq!(
+            cloud_of(w, "p_ada/progress"),
+            Some(json!({ "level": level })),
+            "{what}"
+        );
+    }
+
+    /// Whoever Partii names at the next start, it isn't Ada: Bob, a new guest since he signed out
+    /// everywhere, or a third account.
+    #[test]
+    fn saves_with_the_wrong_name_are_never_sent_whoever_plays_next() {
+        for next in ["bob", "guest", "cara"] {
+            let (dir, edge, w) = wrong_files("rp-next", false);
+            plays_offline(&dir, 51);
+            plays_offline(&dir, 52);
+            match next {
+                "guest" => sign_out(&w, "bob"),
+                next => w.lock().unwrap().device = Some(next.into()),
+            }
+            let a = play(&dir, &edge, None, None);
+            assert_eq!(a.take_save_conflict(), None, "{next}");
+            assert_eq!(cloud_of(&w, "p_bob/progress"), Some(json!({"level":50})));
+            assert_eq!(cloud_of(&w, "p_ada/progress"), Some(json!({"level":1})));
+            drop(a);
+            ada_is_back(&dir, &edge, &w, 2, &[52], next);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// 0.4.3 started with a connection in between, and wrote the right player into the files. Or this
+    /// version did, and stopped before it was done with the saves.
+    #[test]
+    fn saves_with_the_wrong_name_are_found_also_later() {
+        for how in ["0.4.3", "stopped"] {
+            let (dir, edge, w) = wrong_files("rp-later", false);
+            plays_offline(&dir, 52);
+            let folder = dir.join("partii-saves-g");
+            for f in ["guest", "account"] {
+                std::fs::write(folder.join(f), saves::with_sum("p_bob")).unwrap();
+            }
+            if how == "0.4.3" {
+                as_043(&folder);
+            }
+            // Hers from before was written over by 0.4.3, or is still held.
+            let level = if how == "0.4.3" { 1 } else { 2 };
+            drop(play(&dir, &edge, None, None));
+            ada_is_back(&dir, &edge, &w, level, &[52], how);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Ada hasn't answered yet about another save: both are offered, one after the other.
+    #[test]
+    fn a_save_put_aside_before_stays() {
+        for merge in [None, Some(higher as Merge)] {
+            let (dir, edge, w) = wrong_files("rp-both", false);
+            plays_offline(&dir, 52);
+            let folder = dir.join("partii-saves-g");
+            let files = std::fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path());
+            let wait = files
+                .into_iter()
+                .find(|p| p.extension().is_some_and(|x| x == "wait"));
+            let wait = wait.unwrap();
+            let text = std::fs::read_to_string(&wait).unwrap();
+            let mut k: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+            (k["data"], k["id"], k["conflict"]) = (json!(r#"{"level":7}"#), json!(7), json!(true));
+            k["knows"] = json!([]);
+            let old = saves::with_sum(&k.to_string());
+            std::fs::write(wait.with_extension("conflict"), old).unwrap();
+            drop(play(&dir, &edge, None, merge));
+            ada_is_back(&dir, &edge, &w, 2, &[7, 52], "both");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// This version knew who plays, and then an older one started here, with which Bob signed in while
+    /// the files went on naming Ada.
+    #[test]
+    fn after_a_start_of_an_older_version_nothing_is_certain() {
+        for older in [true, false] {
+            let (dir, edge, w) = wrong_files("rp-mixed", false);
+            let folder = dir.join("partii-saves-g");
+            Store::new(folder.clone(), dir.join("q")).trust("p_ada");
+            if older {
+                // (What it does at each start with a file it doesn't know.)
+                let f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(folder.join("named"))
+                    .unwrap();
+                f.set_modified(std::time::SystemTime::now()).unwrap();
+            }
+            plays_offline(&dir, 52);
+            let a = play(&dir, &edge, None, None);
+            drop(a);
+            let (level, offered) = if older { (2, vec![52]) } else { (52, vec![]) };
+            ada_is_back(&dir, &edge, &w, level, &offered, &format!("older: {older}"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Bob played here before Ada did: nothing in the list of who played says that he came again.
+    #[test]
+    fn saves_with_the_wrong_name_are_found_when_he_was_here_first() {
+        let (dir, edge, w) = wrong_files("rp-first", true);
+        plays_offline(&dir, 51);
+        plays_offline(&dir, 52);
+        drop(play(&dir, &edge, None, None));
+        assert_eq!(cloud_of(&w, "p_bob/progress"), Some(json!({"level":50})));
+        ada_is_back(&dir, &edge, &w, 2, &[52], "first");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 0.4.3 let Bob write over hers: nobody can bring it back, and his still isn't sent as hers.
+    #[test]
+    fn what_the_older_version_wrote_over_is_gone_and_nothing_else() {
+        let (dir, edge, w) = wrong_files("rp-over", false);
+        plays_offline(&dir, 52);
+        as_043(&dir.join("partii-saves-g"));
+        drop(play(&dir, &edge, None, None));
+        ada_is_back(&dir, &edge, &w, 1, &[52], "over");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Partii says that the device is hers, or nobody else ever played here: older saves are sent as
+    /// ever, and nobody is asked.
+    #[test]
+    fn older_saves_that_are_right_are_sent() {
+        for (others, held) in [(true, false), (true, true), (false, false)] {
+            let w = Shared::default();
+            let (edge, _) = world(&w);
+            let dir = new_dir("rp-right");
+            let a = play(&dir, &edge, None, None);
+            if others {
+                sign_in(&a, "bob");
+            }
+            sign_in(&a, "ada");
+            w.lock().unwrap().device = Some("ada".into());
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            drop(a);
+            plays_offline_fresh(&dir, 2);
+            as_043(&dir.join("partii-saves-g"));
+            if held {
+                plays_offline(&dir, 3);
+            }
+            if !others {
+                // Also when the device isn't hers any more: then it waits for her.
+                sign_out(&w, "ada");
+            }
+            let a = play(&dir, &edge, None, None);
+            if !others {
+                sign_in(&a, "ada");
+            }
+            until("sent", || a.pending_writes() == 0);
+            let level = if held { 3 } else { 2 };
+            assert_eq!(
+                cloud_of(&w, "p_ada/progress"),
+                Some(json!({ "level": level }))
+            );
+            drop(a);
+            assert_eq!(aside(&dir, &edge), Vec::<String>::new());
+            let left = std::fs::read_dir(dir.join("partii-saves-g"))
+                .unwrap()
+                .flatten();
+            let left = left.map(|e| e.file_name().to_string_lossy().into_owned());
+            assert!(left.into_iter().all(|f| !f.ends_with(".held")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn plays_offline_fresh(dir: &Path, level: u32) {
+        let a = launch_with(dir, OFFLINE, None);
+        let _ = a.read_save("progress");
+        a.write_save("progress", &json!({ "level": level }).to_string());
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
     }
 }
