@@ -1632,7 +1632,13 @@ pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: 
                 }
             }
         }
-        lock(st).writing = false;
+        {
+            let mut s = lock(st);
+            s.writing = false;
+            if s.dirty.is_empty() {
+                s.quit_waited = Duration::ZERO;
+            }
+        }
         tries = if failed.is_empty() && !unlocks {
             0
         } else {

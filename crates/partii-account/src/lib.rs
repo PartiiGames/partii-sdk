@@ -226,6 +226,8 @@ struct State {
     unlocks_dirty: bool,
     /// The disk's thread is writing.
     writing: bool,
+    /// How long the game's end has waited for the disk (`Account::files_done`), until it's done.
+    quit_waited: Duration,
     /// Why this player's queued achievements were refused, while they wait.
     unlocks_refused: Option<String>,
     /// No answer to this player's achievements this many times in a row: not before `unlocks_next`.
@@ -901,16 +903,21 @@ impl Drop for Account {
 }
 
 impl Account {
-    /// Wait until what's kept is on the disk, for the end of the game.
+    /// Wait until what's kept is on the disk, for the end of the game. `end_session` and letting go of
+    /// the account share the time: phones end an app that hangs for longer.
     fn files_done(&self) {
-        self.wait_until_kept(saves::QUIT_WAIT);
+        let left = saves::QUIT_WAIT.saturating_sub(lock(&self.st).quit_waited);
+        let since = Instant::now();
+        if !on_disk(&self.st, left) {
+            lock(&self.st).quit_waited += since.elapsed();
+        }
     }
-    /// Wait until every save and achievement is on this device, `limit` at most. False: not yet, or it
+    /// Wait until every save and achievement is on this device, `limit` and a minute at most. False: not yet, or it
     /// can't be kept (`take_save_error`). Each is written at once, on a thread of its own, and the
     /// game's end waits for it by itself. This is for a phone, where a game that's put away may be
     /// ended later without a word: save, and then call this when it goes to the background.
     pub fn wait_until_kept(&self, limit: Duration) -> bool {
-        on_disk(&self.st, limit)
+        on_disk(&self.st, limit.min(Duration::from_secs(60)))
     }
 
     pub fn start(cfg: AccountConfig) -> Account {
@@ -7101,6 +7108,40 @@ mod tests {
         assert!(a.wait_until_kept(Duration::from_secs(20)));
         assert_eq!(kept_on_disk(&dir).len(), 1);
         SLOW.lock().unwrap().retain(|(d, _)| *d != dir);
+        a.write_save("progress", r#"{"level":4}"#);
+        assert!(a.wait_until_kept(Duration::MAX));
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `end_session` and letting go of the account wait 2 seconds in all, and again after the disk was
+    /// done.
+    #[test]
+    fn a_disk_that_hangs_holds_the_end_up_once() {
+        let dir = new_dir("slow-hangs");
+        let a = launch(&dir, OFFLINE, None);
+        let slow = |takes| SLOW.lock().unwrap().push((dir.clone(), takes));
+        let fast = || SLOW.lock().unwrap().retain(|(d, _)| *d != dir);
+        slow(Duration::from_secs(4));
+        a.write_save("progress", r#"{"level":1}"#);
+        let since = Instant::now();
+        a.end_session(Duration::ZERO);
+        assert!(since.elapsed() >= saves::QUIT_WAIT);
+        a.files_done();
+        assert!(
+            since.elapsed() < saves::QUIT_WAIT * 3 / 2,
+            "{:?}",
+            since.elapsed()
+        );
+        // The game went on after all.
+        fast();
+        until("on the disk", || on_disk(&a.st, Duration::ZERO));
+        slow(Duration::from_millis(500));
+        a.write_save("progress", r#"{"level":2}"#);
+        drop(a);
+        fast();
+        let a = launch(&dir, OFFLINE, None);
+        assert_eq!(a.read_save("progress").as_deref(), Some(r#"{"level":2}"#));
         drop(a);
         let _ = std::fs::remove_dir_all(dir);
     }
