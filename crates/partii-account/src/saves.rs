@@ -907,6 +907,8 @@ pub(crate) const DISK_WAIT: Duration = Duration::from_secs(2);
 
 /// And on the game's.
 pub(crate) const GAME_WAIT: Duration = Duration::from_millis(200);
+/// How long the end of a game waits for its last save to be on the disk.
+pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(2);
 
 /// How long the saves of someone who doesn't play here any more stay on the device.
 const KEEP_OTHERS: Duration = Duration::from_secs(90 * 86_400);
@@ -1582,7 +1584,13 @@ pub(crate) fn disk(store: Store, merge: Option<Merge>, st: &Mutex<State>, wake: 
                     |k: &KeptSave| k.conflict == conflict && k.player == *player && k.slot == *slot;
                 *kind == Kind::Seen || s.kept.iter().any(is)
             };
-            todo.sort_by_cached_key(|key| (!there(key), key.2 == Kind::Conflict));
+            // And what only this device has goes before the copies of what Partii has.
+            let turn = |key: &Key| match key.2 {
+                _ if !there(key) => 2,
+                Kind::Seen => 1,
+                _ => 0,
+            };
+            todo.sort_by_cached_key(|key| (turn(key), key.2 == Kind::Conflict));
         }
         for key in todo {
             let waits = failed.iter().any(|f| {

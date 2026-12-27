@@ -892,7 +892,8 @@ impl Drop for Over {
     }
 }
 
-/// A game that quits right after a save: the files are done first, a matter of milliseconds.
+/// A game that quits right after a save: the files are done first. A matter of milliseconds, and on a
+/// slow disk `saves::QUIT_WAIT` at most.
 impl Drop for Account {
     fn drop(&mut self) {
         self.files_done();
@@ -900,9 +901,16 @@ impl Drop for Account {
 }
 
 impl Account {
-    /// Wait until what's kept is on the disk, a fifth of a second at most.
+    /// Wait until what's kept is on the disk, for the end of the game.
     fn files_done(&self) {
-        on_disk(&self.st, saves::GAME_WAIT);
+        self.wait_until_kept(saves::QUIT_WAIT);
+    }
+    /// Wait until every save and achievement is on this device, `limit` at most. False: not yet, or it
+    /// can't be kept (`take_save_error`). Each is written at once, on a thread of its own, and the
+    /// game's end waits for it by itself. This is for a phone, where a game that's put away may be
+    /// ended later without a word: save, and then call this when it goes to the background.
+    pub fn wait_until_kept(&self, limit: Duration) -> bool {
+        on_disk(&self.st, limit)
     }
 
     pub fn start(cfg: AccountConfig) -> Account {
@@ -2071,8 +2079,9 @@ impl Account {
         (!s.achievement_errors.is_empty()).then(|| s.achievement_errors.remove(0))
     }
 
-    /// On quit: records session_end {secs} and sends what's queued, waiting
-    /// up to `wait`. True when everything went; the rest is sent next launch.
+    /// On quit: waits until the last save is on this device (milliseconds, on a slow disk 2 seconds at
+    /// most; dropping the `Account` does too), records session_end {secs} and sends what's queued,
+    /// waiting up to `wait`. True when everything went; the rest is sent next launch.
     pub fn end_session(&self, wait: std::time::Duration) -> bool {
         self.files_done();
         self.analytics.end_session(&self.session, wait)
@@ -3517,7 +3526,8 @@ mod tests {
         let s = launch(&dir, &edge, Some(token_for("p_sam")));
         until("ready", || s.ready());
         assert_eq!(got.lock().unwrap()[2..], ["p_sam sams"]);
-        assert!(!dir.join("partii-achievements-g.json").exists());
+        let queue = dir.join("partii-achievements-g.json");
+        until("nothing waits", || !queue.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6426,8 +6436,15 @@ mod tests {
     type Watch = Box<dyn FnMut() + Send>;
     static POWER: Mutex<Vec<(PathBuf, Watch)>> = Mutex::new(Vec::new());
 
+    /// Folders on a slow disk: how long each change of a file takes there.
+    static SLOW: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
     /// See `saves::power`.
     pub(crate) fn power(path: &Path) {
+        let slow = SLOW.lock().unwrap().clone();
+        for (_, takes) in slow.iter().filter(|(dir, _)| path.starts_with(dir)) {
+            std::thread::sleep(*takes);
+        }
         let mut all = POWER.lock().unwrap();
         for (_, look) in all.iter_mut().filter(|(dir, _)| path.starts_with(dir)) {
             look();
@@ -7034,5 +7051,69 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!((device_id(&dir), mode()), (id, 0o600));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The player quits right after a save, signed out or without a connection, the disk takes a second
+    /// for each step, and the game is killed the moment it let go of the account.
+    #[test]
+    fn a_save_right_before_the_end_is_kept_on_a_slow_disk() {
+        for out in [true, false] {
+            let (mut a, dir, ..) = ada_signed_out("slow-end", None);
+            a.write_save("progress", r#"{"level":2}"#);
+            until("noticed", || a.signed_out());
+            until("on the disk", || on_disk(&a.st, Duration::ZERO));
+            if !out {
+                drop(a);
+                a = launch(&dir, OFFLINE, None);
+            }
+            assert!(a.read_save("progress").is_some());
+            SLOW.lock()
+                .unwrap()
+                .push((dir.clone(), Duration::from_secs(1)));
+            a.write_save("progress", r#"{"level":3}"#);
+            assert!(!a.wait_until_kept(Duration::ZERO));
+            drop(a);
+            // Whatever was still to be done isn't: the game is over.
+            let there = dir.with_extension("then");
+            copy_dir(&dir, &there);
+            SLOW.lock().unwrap().retain(|(d, _)| *d != dir);
+            let a = launch(&there, OFFLINE, None);
+            assert_eq!(
+                a.read_save("progress").as_deref(),
+                Some(r#"{"level":3}"#),
+                "signed out: {out}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir_all(there);
+        }
+    }
+
+    /// A phone puts the game away: the save is there before the game says it's done.
+    #[test]
+    fn a_game_can_wait_until_its_save_is_kept() {
+        let dir = new_dir("slow-away");
+        let a = launch(&dir, OFFLINE, None);
+        SLOW.lock()
+            .unwrap()
+            .push((dir.clone(), Duration::from_millis(400)));
+        a.write_save("progress", r#"{"level":3}"#);
+        assert!(!a.wait_until_kept(Duration::from_millis(50)));
+        assert!(a.wait_until_kept(Duration::from_secs(20)));
+        assert_eq!(kept_on_disk(&dir).len(), 1);
+        SLOW.lock().unwrap().retain(|(d, _)| *d != dir);
+        drop(a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(e.file_name());
+            match e.path().is_dir() {
+                true => copy_dir(&e.path(), &to),
+                // (One that's just being moved into place is gone by now.)
+                false => drop(std::fs::copy(e.path(), to)),
+            }
+        }
     }
 }

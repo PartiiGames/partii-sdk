@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.5 (not published yet)
+
+**If your game uses `partii-account`, update to this version.** The last save is on the disk before the game closes, also on a slow disk.
+
+`partii-account` and `bevy_partii`. No game has to change anything to update.
+
+- `partii-account`: letting go of the `Account`, when the game closes or the player signs out in it, waits until the last save is on this device: milliseconds, and on a slow disk 2 seconds at most. `end_session` does too. (`std::process::exit` lets go of nothing: drop the `Account` first.)
+- `partii-account`: the new `wait_until_kept` waits for the same, for a game on a phone that's put away: save, and then call it.
+
 ## 0.4.4 (2026-12-27)
 
 **If players of your game sign in, update to this version.** After somebody signs in in your game, a start without a connection now plays as them.
